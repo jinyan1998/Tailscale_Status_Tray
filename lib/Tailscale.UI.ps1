@@ -214,9 +214,9 @@ function Start-TailscaleTrayUi {
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Tailscale Status"
-        Width="1320"
+        Width="1040"
         Height="900"
-        MinWidth="1040"
+        MinWidth="920"
         MinHeight="760"
         WindowStartupLocation="CenterScreen"
         ResizeMode="CanResize"
@@ -276,6 +276,18 @@ function Start-TailscaleTrayUi {
         <Style x:Key="CardSubtitleStyle" TargetType="TextBlock">
             <Setter Property="Foreground" Value="#667085"/>
             <Setter Property="FontSize" Value="11"/>
+        </Style>
+
+        <Style x:Key="CenteredCellTextStyle" TargetType="TextBlock">
+            <Setter Property="TextAlignment" Value="Center"/>
+            <Setter Property="HorizontalAlignment" Value="Center"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="Foreground" Value="#1E2430"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding RelativeSource={RelativeSource AncestorType=DataGridRow}, Path=IsSelected}" Value="True">
+                    <Setter Property="Foreground" Value="#F8FBFF"/>
+                </DataTrigger>
+            </Style.Triggers>
         </Style>
 
         <Style TargetType="DataGrid">
@@ -340,6 +352,12 @@ function Start-TailscaleTrayUi {
             <Setter Property="TextBlock.TextAlignment" Value="Center"/>
             <Setter Property="HorizontalContentAlignment" Value="Center"/>
             <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Style.Triggers>
+                <Trigger Property="IsSelected" Value="True">
+                    <Setter Property="Foreground" Value="#F8FBFF"/>
+                    <Setter Property="Background" Value="#16345C"/>
+                </Trigger>
+            </Style.Triggers>
         </Style>
     </Window.Resources>
 
@@ -470,11 +488,7 @@ function Start-TailscaleTrayUi {
                                 <DataGrid.Columns>
                                     <DataGridTextColumn Header="Name" Binding="{Binding Name}" Width="170">
                                         <DataGridTextColumn.ElementStyle>
-                                            <Style TargetType="TextBlock">
-                                                <Setter Property="TextAlignment" Value="Center"/>
-                                                <Setter Property="HorizontalAlignment" Value="Center"/>
-                                                <Setter Property="VerticalAlignment" Value="Center"/>
-                                            </Style>
+                                            <StaticResource ResourceKey="CenteredCellTextStyle"/>
                                         </DataGridTextColumn.ElementStyle>
                                     </DataGridTextColumn>
                                     <DataGridTemplateColumn Header="Active" Width="86">
@@ -506,38 +520,22 @@ function Start-TailscaleTrayUi {
                                     </DataGridTemplateColumn>
                                     <DataGridTextColumn Header="Relay" Binding="{Binding Relay}" Width="92">
                                         <DataGridTextColumn.ElementStyle>
-                                            <Style TargetType="TextBlock">
-                                                <Setter Property="TextAlignment" Value="Center"/>
-                                                <Setter Property="HorizontalAlignment" Value="Center"/>
-                                                <Setter Property="VerticalAlignment" Value="Center"/>
-                                            </Style>
+                                            <StaticResource ResourceKey="CenteredCellTextStyle"/>
                                         </DataGridTextColumn.ElementStyle>
                                     </DataGridTextColumn>
                                     <DataGridTextColumn Header="Current Path" Binding="{Binding Endpoint}" Width="2*">
                                         <DataGridTextColumn.ElementStyle>
-                                            <Style TargetType="TextBlock">
-                                                <Setter Property="TextAlignment" Value="Center"/>
-                                                <Setter Property="HorizontalAlignment" Value="Center"/>
-                                                <Setter Property="VerticalAlignment" Value="Center"/>
-                                            </Style>
+                                            <StaticResource ResourceKey="CenteredCellTextStyle"/>
                                         </DataGridTextColumn.ElementStyle>
                                     </DataGridTextColumn>
                                     <DataGridTextColumn Header="OS" Binding="{Binding OS}" Width="92">
                                         <DataGridTextColumn.ElementStyle>
-                                            <Style TargetType="TextBlock">
-                                                <Setter Property="TextAlignment" Value="Center"/>
-                                                <Setter Property="HorizontalAlignment" Value="Center"/>
-                                                <Setter Property="VerticalAlignment" Value="Center"/>
-                                            </Style>
+                                            <StaticResource ResourceKey="CenteredCellTextStyle"/>
                                         </DataGridTextColumn.ElementStyle>
                                     </DataGridTextColumn>
                                     <DataGridTextColumn Header="Tailscale IP" Binding="{Binding IP}" Width="154">
                                         <DataGridTextColumn.ElementStyle>
-                                            <Style TargetType="TextBlock">
-                                                <Setter Property="TextAlignment" Value="Center"/>
-                                                <Setter Property="HorizontalAlignment" Value="Center"/>
-                                                <Setter Property="VerticalAlignment" Value="Center"/>
-                                            </Style>
+                                            <StaticResource ResourceKey="CenteredCellTextStyle"/>
                                         </DataGridTextColumn.ElementStyle>
                                     </DataGridTextColumn>
                                 </DataGrid.Columns>
@@ -574,20 +572,12 @@ function Start-TailscaleTrayUi {
                                     </DataGridTemplateColumn>
                                     <DataGridTextColumn Header="Region" Binding="{Binding Region}" Width="*">
                                         <DataGridTextColumn.ElementStyle>
-                                            <Style TargetType="TextBlock">
-                                                <Setter Property="TextAlignment" Value="Center"/>
-                                                <Setter Property="HorizontalAlignment" Value="Center"/>
-                                                <Setter Property="VerticalAlignment" Value="Center"/>
-                                            </Style>
+                                            <StaticResource ResourceKey="CenteredCellTextStyle"/>
                                         </DataGridTextColumn.ElementStyle>
                                     </DataGridTextColumn>
                                     <DataGridTextColumn Header="Nearest" Binding="{Binding Nearest}" Width="80">
                                         <DataGridTextColumn.ElementStyle>
-                                            <Style TargetType="TextBlock">
-                                                <Setter Property="TextAlignment" Value="Center"/>
-                                                <Setter Property="HorizontalAlignment" Value="Center"/>
-                                                <Setter Property="VerticalAlignment" Value="Center"/>
-                                            </Style>
+                                            <StaticResource ResourceKey="CenteredCellTextStyle"/>
                                         </DataGridTextColumn.ElementStyle>
                                     </DataGridTextColumn>
                                 </DataGrid.Columns>
@@ -687,6 +677,7 @@ function Start-TailscaleTrayUi {
         HasRelayData = $false
         LastActiveRelaySummary = "None"
         LastRelayMetaText = "Waiting for relay refresh..."
+        LastDragPeerTarget = $null
     }
 
     $refreshTimeout = [TimeSpan]::FromSeconds(20)
@@ -1880,12 +1871,19 @@ function Start-TailscaleTrayUi {
         $position = $eventArgs.GetPosition($peerGrid)
         $targetRow = Get-PeerDropRow -Position $position
         if (-not $targetRow -or -not $targetRow.TaildropTarget -or -not $targetRow.TaildropOnline) {
+            if ($uiState.LastDragPeerTarget) {
+                $peerGrid.UnselectAll()
+                $uiState.LastDragPeerTarget = $null
+            }
             $eventArgs.Effects = [System.Windows.DragDropEffects]::None
             $eventArgs.Handled = $true
             return
         }
 
-        $peerGrid.SelectedItem = $targetRow
+        if ($uiState.LastDragPeerTarget -ne $targetRow) {
+            $peerGrid.SelectedItem = $targetRow
+            $uiState.LastDragPeerTarget = $targetRow
+        }
         $eventArgs.Effects = [System.Windows.DragDropEffects]::Copy
         $eventArgs.Handled = $true
     })
@@ -1894,6 +1892,7 @@ function Start-TailscaleTrayUi {
         param($sender, [System.Windows.DragEventArgs]$eventArgs)
         if (-not $peerGrid.IsMouseOver) {
             $peerGrid.UnselectAll()
+            $uiState.LastDragPeerTarget = $null
         }
     })
 
@@ -1921,6 +1920,7 @@ function Start-TailscaleTrayUi {
         }
         finally {
             $peerGrid.UnselectAll()
+            $uiState.LastDragPeerTarget = $null
             $eventArgs.Handled = $true
         }
     })
