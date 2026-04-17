@@ -154,21 +154,6 @@ Key files:
 - PowerShell 5.1 or later
 - Taildrop enabled if you want file sending
 
-### Known Limitations
-
-- Windows-only desktop utility
-- Relay latency depends on `tailscale netcheck` output
-- Taildrop behavior is limited by the official CLI and Taildrop feature support
-- In restricted environments, reading status may fail if access to `tailscaled` is blocked
-
-### Future Ideas
-
-- Launch on startup
-- Search and filter peers
-- Group devices
-- Better desktop notifications
-- More detailed file transfer feedback
-- Cleaner packaging and release flow
 
 ---
 
@@ -320,19 +305,3 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\TailscaleTray.ps1 -Headles
 - `tailscale` 命令可用
 - PowerShell 5.1 或更高版本
 - 若要发送文件，需要启用 Taildrop
-
-### 已知限制
-
-- 目前是 Windows-only 桌面工具
-- relay 延迟依赖 `tailscale netcheck` 输出格式
-- Taildrop 发送能力受 Tailscale 官方 CLI 和 Taildrop 功能限制
-- 某些环境下如果 `tailscaled` 权限受限，CLI 可能无法读取状态
-
-### 后续可扩展方向
-
-- 开机自启
-- 设备搜索和过滤
-- 节点分组显示
-- 通知中心 / Toast 提醒
-- 更完整的发送进度提示
-- 打包和发布流程整理
