@@ -178,6 +178,162 @@ public static class TailscaleStatusNativeMethods
     }
 }
 
+function Ensure-GlobalMouseMonitorType {
+    try {
+        if (-not ("TailscaleStatusGlobalMouseMonitor" -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+
+public static class TailscaleStatusGlobalMouseMonitor
+{
+    private const int WH_MOUSE_LL = 14;
+    private const int WM_MOUSEMOVE = 0x0200;
+    private const int WM_LBUTTONDOWN = 0x0201;
+    private const int WM_LBUTTONUP = 0x0202;
+    private const int WM_MOUSEWHEEL = 0x020A;
+
+    private static IntPtr _hookHandle = IntPtr.Zero;
+    private static HookProc _hookProc = HookCallback;
+    private static readonly object _sync = new object();
+    private static bool _leftButtonDown;
+    private static int _lastX;
+    private static int _lastY;
+    private static int _wheelDelta;
+
+    public static bool LeftButtonDown
+    {
+        get { lock (_sync) { return _leftButtonDown; } }
+    }
+
+    public static int LastX
+    {
+        get { lock (_sync) { return _lastX; } }
+    }
+
+    public static int LastY
+    {
+        get { lock (_sync) { return _lastY; } }
+    }
+
+    public static void Start()
+    {
+        lock (_sync)
+        {
+            if (_hookHandle != IntPtr.Zero)
+            {
+                return;
+            }
+
+            using (Process process = Process.GetCurrentProcess())
+            using (ProcessModule module = process.MainModule)
+            {
+                IntPtr moduleHandle = GetModuleHandle(module.ModuleName);
+                _hookHandle = SetWindowsHookEx(WH_MOUSE_LL, _hookProc, moduleHandle, 0);
+                if (_hookHandle == IntPtr.Zero)
+                {
+                    throw new System.ComponentModel.Win32Exception();
+                }
+            }
+        }
+    }
+
+    public static void Stop()
+    {
+        lock (_sync)
+        {
+            if (_hookHandle == IntPtr.Zero)
+            {
+                return;
+            }
+
+            UnhookWindowsHookEx(_hookHandle);
+            _hookHandle = IntPtr.Zero;
+            _wheelDelta = 0;
+            _leftButtonDown = false;
+        }
+    }
+
+    public static int ConsumeWheelDelta()
+    {
+        lock (_sync)
+        {
+            int delta = _wheelDelta;
+            _wheelDelta = 0;
+            return delta;
+        }
+    }
+
+    private static IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+    {
+        if (nCode >= 0)
+        {
+            int message = wParam.ToInt32();
+            MSLLHOOKSTRUCT data = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
+            lock (_sync)
+            {
+                _lastX = data.pt.x;
+                _lastY = data.pt.y;
+
+                if (message == WM_LBUTTONDOWN)
+                {
+                    _leftButtonDown = true;
+                }
+                else if (message == WM_LBUTTONUP)
+                {
+                    _leftButtonDown = false;
+                }
+                else if (message == WM_MOUSEWHEEL)
+                {
+                    short wheel = unchecked((short)((data.mouseData >> 16) & 0xFFFF));
+                    _wheelDelta += wheel;
+                }
+            }
+        }
+
+        return CallNextHookEx(_hookHandle, nCode, wParam, lParam);
+    }
+
+    private delegate IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT
+    {
+        public int x;
+        public int y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MSLLHOOKSTRUCT
+    {
+        public POINT pt;
+        public int mouseData;
+        public int flags;
+        public int time;
+        public IntPtr dwExtraInfo;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    private static extern IntPtr SetWindowsHookEx(int idHook, HookProc lpfn, IntPtr hMod, uint dwThreadId);
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    private static extern IntPtr GetModuleHandle(string lpModuleName);
+}
+'@
+        }
+    }
+    catch {
+    }
+}
+
 function Get-AppIconPath {
     if (-not $PSScriptRoot) {
         return $null
@@ -209,6 +365,7 @@ function Start-TailscaleTrayUi {
 
     $script:isRefreshing = $false
     Ensure-AppUserModelId -AppUserModelId "syncccc.tailscalestatus.tray"
+    Ensure-GlobalMouseMonitorType
 
     [xml]$xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -594,9 +751,227 @@ function Start-TailscaleTrayUi {
     $reader = New-Object System.Xml.XmlNodeReader($xaml)
     $window = [System.Windows.Markup.XamlReader]::Load($reader)
 
+    [xml]$quickSendXaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Taildrop Quick Send"
+        Width="360"
+        Height="500"
+        MinWidth="360"
+        MinHeight="360"
+        WindowStyle="None"
+        ResizeMode="NoResize"
+        AllowsTransparency="True"
+        Background="Transparent"
+        ShowInTaskbar="False"
+        ShowActivated="True"
+        Topmost="True"
+        SnapsToDevicePixels="True"
+        UseLayoutRounding="True">
+    <Window.Resources>
+        <Style x:Key="QuickSendListItemStyle" TargetType="ListBoxItem">
+            <Setter Property="Padding" Value="0"/>
+            <Setter Property="Margin" Value="0"/>
+            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+            <Setter Property="Background" Value="#F4F7FB"/>
+            <Setter Property="BorderBrush" Value="#DCE4F1"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Foreground" Value="#1E2430"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ListBoxItem">
+                        <Border x:Name="ItemChrome"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="12"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="Stretch" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="ItemChrome" Property="Background" Value="#E9F0FB"/>
+                                <Setter TargetName="ItemChrome" Property="BorderBrush" Value="#A8C0EB"/>
+                            </Trigger>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter TargetName="ItemChrome" Property="Background" Value="#16345C"/>
+                                <Setter TargetName="ItemChrome" Property="BorderBrush" Value="#16345C"/>
+                                <Setter Property="Foreground" Value="#F8FBFF"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <Border CornerRadius="22"
+            Background="#F7F8FC"
+            BorderBrush="#1AFFFFFF"
+            BorderThickness="1"
+            Padding="14">
+        <Border.Effect>
+            <DropShadowEffect Color="#3C0B1220" BlurRadius="20" ShadowDepth="4" Opacity="0.35"/>
+        </Border.Effect>
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
+
+            <StackPanel>
+                <TextBlock Text="Taildrop Quick Send"
+                           FontSize="17"
+                           FontWeight="SemiBold"
+                           Foreground="#162033"/>
+                <TextBlock x:Name="QuickSendSubtitleText"
+                           Margin="0,5,0,0"
+                           Text="Drag onto an online device below."
+                           FontSize="11"
+                           Foreground="#667085"/>
+            </StackPanel>
+
+            <Border Grid.Row="1"
+                    Margin="0,12,0,10"
+                    CornerRadius="12"
+                    Background="#EAF0FA"
+                    Padding="10,8">
+                <TextBlock x:Name="QuickSendStatusText"
+                           Text="Waiting for files near the drop edge."
+                           FontSize="11"
+                           Foreground="#44536A"
+                           TextWrapping="Wrap"/>
+            </Border>
+
+            <Border Grid.Row="2"
+                    Background="#EEF2F8"
+                    CornerRadius="16"
+                    Padding="8">
+                <Grid>
+                    <ListBox x:Name="QuickSendList"
+                             BorderThickness="0"
+                             Background="Transparent"
+                             SelectionMode="Single"
+                             ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                             ScrollViewer.VerticalScrollBarVisibility="Auto"
+                             ItemContainerStyle="{StaticResource QuickSendListItemStyle}">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <Grid Margin="12,9">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel>
+                                        <TextBlock Text="{Binding Name}"
+                                                   FontSize="13"
+                                                   FontWeight="SemiBold">
+                                            <TextBlock.Style>
+                                                <Style TargetType="TextBlock">
+                                                    <Setter Property="Foreground" Value="#162033"/>
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding RelativeSource={RelativeSource AncestorType=ListBoxItem}, Path=IsSelected}" Value="True">
+                                                            <Setter Property="Foreground" Value="#F8FBFF"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </TextBlock.Style>
+                                        </TextBlock>
+                                        <TextBlock Margin="0,2,0,0"
+                                                   Text="{Binding OS}"
+                                                   FontSize="10.5">
+                                            <TextBlock.Style>
+                                                <Style TargetType="TextBlock">
+                                                    <Setter Property="Foreground" Value="#667085"/>
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding RelativeSource={RelativeSource AncestorType=ListBoxItem}, Path=IsSelected}" Value="True">
+                                                            <Setter Property="Foreground" Value="#D8E6FF"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </TextBlock.Style>
+                                        </TextBlock>
+                                    </StackPanel>
+                                    <TextBlock Grid.Column="1"
+                                               Margin="16,0,0,0"
+                                               VerticalAlignment="Center"
+                                               Text="{Binding IP}"
+                                               FontSize="10.5">
+                                        <TextBlock.Style>
+                                            <Style TargetType="TextBlock">
+                                                <Setter Property="Foreground" Value="#52627B"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding RelativeSource={RelativeSource AncestorType=ListBoxItem}, Path=IsSelected}" Value="True">
+                                                        <Setter Property="Foreground" Value="#F8FBFF"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </TextBlock.Style>
+                                    </TextBlock>
+                                </Grid>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                    <TextBlock x:Name="QuickSendEmptyText"
+                               Visibility="Collapsed"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center"
+                               TextAlignment="Center"
+                               Text="No online devices are ready yet."
+                               FontSize="12"
+                               FontWeight="SemiBold"
+                               Foreground="#667085"/>
+                </Grid>
+            </Border>
+        </Grid>
+    </Border>
+</Window>
+"@
+
+    [xml]$dropZoneXaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Taildrop Drop Edge"
+        Width="14"
+        Height="164"
+        WindowStyle="None"
+        ResizeMode="NoResize"
+        AllowsTransparency="True"
+        Background="#01000000"
+        ShowInTaskbar="False"
+        ShowActivated="False"
+        Topmost="True"
+        SnapsToDevicePixels="True"
+        UseLayoutRounding="True">
+    <Grid>
+        <Border x:Name="DropZoneVisual"
+                CornerRadius="9"
+                Background="#013D7CFF"
+                BorderBrush="#053D7CFF"
+                BorderThickness="1"
+                Opacity="0.02"/>
+    </Grid>
+</Window>
+"@
+
     function Get-XamlControl {
         param([string]$Name)
         return $window.FindName($Name)
+    }
+
+    $quickSendReader = New-Object System.Xml.XmlNodeReader($quickSendXaml)
+    $quickSendWindow = [System.Windows.Markup.XamlReader]::Load($quickSendReader)
+    function Get-QuickSendControl {
+        param([string]$Name)
+        return $quickSendWindow.FindName($Name)
+    }
+
+    $dropZoneReader = New-Object System.Xml.XmlNodeReader($dropZoneXaml)
+    $dropZoneWindow = [System.Windows.Markup.XamlReader]::Load($dropZoneReader)
+    function Get-DropZoneControl {
+        param([string]$Name)
+        return $dropZoneWindow.FindName($Name)
     }
 
     $summaryTitleText = Get-XamlControl -Name "SummaryTitleText"
@@ -610,11 +985,21 @@ function Start-TailscaleTrayUi {
     $peerGrid = Get-XamlControl -Name "PeerGrid"
     $relayGrid = Get-XamlControl -Name "RelayGrid"
     $refreshButton = Get-XamlControl -Name "RefreshButton"
+    $quickSendList = Get-QuickSendControl -Name "QuickSendList"
+    $quickSendSubtitleText = Get-QuickSendControl -Name "QuickSendSubtitleText"
+    $quickSendStatusText = Get-QuickSendControl -Name "QuickSendStatusText"
+    $quickSendEmptyText = Get-QuickSendControl -Name "QuickSendEmptyText"
+    $dropZoneVisual = Get-DropZoneControl -Name "DropZoneVisual"
     $peerGrid.AllowDrop = $true
+    $quickSendList.AllowDrop = $true
+    $quickSendWindow.AllowDrop = $true
+    $dropZoneWindow.AllowDrop = $true
     $peerItems = New-Object 'System.Collections.ObjectModel.ObservableCollection[object]'
     $relayItems = New-Object 'System.Collections.ObjectModel.ObservableCollection[object]'
+    $quickSendItems = New-Object 'System.Collections.ObjectModel.ObservableCollection[object]'
     $peerGrid.ItemsSource = $peerItems
     $relayGrid.ItemsSource = $relayItems
+    $quickSendList.ItemsSource = $quickSendItems
 
     $iconPath = Get-AppIconPath
     if ($iconPath -and (Test-Path -LiteralPath $iconPath)) {
@@ -678,6 +1063,16 @@ function Start-TailscaleTrayUi {
         LastActiveRelaySummary = "None"
         LastRelayMetaText = "Waiting for relay refresh..."
         LastDragPeerTarget = $null
+        LastDragPeerTargetKey = ""
+        LastQuickSendTarget = $null
+        PendingQuickSendFiles = @()
+        QuickSendVisible = $false
+        QuickSendHideAt = $null
+        QuickSendShowingForDrag = $false
+        RecentTaildropTargets = (New-Object System.Collections.ArrayList)
+        QuickSendWindowSource = $null
+        QuickSendMouseWheelHook = $null
+        DropZoneExpanded = $false
     }
 
     $refreshTimeout = [TimeSpan]::FromSeconds(20)
@@ -688,6 +1083,10 @@ function Start-TailscaleTrayUi {
     $relayAnimationTimer.Interval = [TimeSpan]::FromMilliseconds(16)
     $fileSendPollTimer = New-Object System.Windows.Threading.DispatcherTimer
     $fileSendPollTimer.Interval = [TimeSpan]::FromMilliseconds(300)
+    $quickSendHideTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $quickSendHideTimer.Interval = [TimeSpan]::FromMilliseconds(120)
+    $globalInputTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $globalInputTimer.Interval = [TimeSpan]::FromMilliseconds(33)
 
     $fileSendState = [pscustomobject]@{
         Process = $null
@@ -756,6 +1155,259 @@ function Start-TailscaleTrayUi {
         return $null
     }
 
+    function Set-DropZoneVisualState {
+        param([string]$State)
+
+        switch ($State) {
+            "active" {
+                $dropZoneVisual.Opacity = 0.4
+                $dropZoneVisual.Background = "#453D7CFF"
+                $dropZoneVisual.BorderBrush = "#7F9FCBFF"
+            }
+            "ready" {
+                $dropZoneVisual.Opacity = 0.02
+                $dropZoneVisual.Background = "#013D7CFF"
+                $dropZoneVisual.BorderBrush = "#053D7CFF"
+            }
+            default {
+                $dropZoneVisual.Opacity = 0.02
+                $dropZoneVisual.Background = "#013D7CFF"
+                $dropZoneVisual.BorderBrush = "#053D7CFF"
+            }
+        }
+    }
+
+    function Update-DropSurfaceLayout {
+        $workArea = [System.Windows.SystemParameters]::WorkArea
+        $edgeWidth = if ($uiState.DropZoneExpanded) { 118.0 } else { 14.0 }
+        $edgeHeight = if ($uiState.DropZoneExpanded) { 184.0 } else { 164.0 }
+        $edgeRightMargin = 10.0
+        $edgeBottomMargin = 12.0
+
+        $dropZoneWindow.Width = $edgeWidth
+        $dropZoneWindow.Height = $edgeHeight
+        $dropZoneWindow.Left = [Math]::Max($workArea.Left, $workArea.Right - $edgeWidth - $edgeRightMargin)
+        $dropZoneWindow.Top = [Math]::Max($workArea.Top, $workArea.Bottom - $edgeHeight - $edgeBottomMargin)
+
+        $panelWidth = [double]$quickSendWindow.Width
+        $panelHeight = [double]$quickSendWindow.Height
+        $panelRightMargin = 28.0
+        $panelBottomMargin = 24.0
+        $quickSendWindow.Left = [Math]::Max($workArea.Left + 12.0, $workArea.Right - $panelWidth - $panelRightMargin)
+        $quickSendWindow.Top = [Math]::Max($workArea.Top + 12.0, $workArea.Bottom - $panelHeight - $panelBottomMargin)
+    }
+
+    function Set-DropZoneExpanded {
+        param([bool]$Expanded)
+
+        if ($uiState.DropZoneExpanded -eq $Expanded) {
+            return
+        }
+
+        $uiState.DropZoneExpanded = $Expanded
+        Update-DropSurfaceLayout
+        if ($Expanded) {
+            Set-DropZoneVisualState -State "ready"
+        }
+        elseif (-not $uiState.QuickSendVisible) {
+            Set-DropZoneVisualState -State "idle"
+        }
+    }
+
+    function Update-QuickSendEmptyState {
+        $hasItems = ($quickSendItems.Count -gt 0)
+        $quickSendEmptyText.Visibility = if ($hasItems) { [System.Windows.Visibility]::Collapsed } else { [System.Windows.Visibility]::Visible }
+    }
+
+    function Get-RecentTaildropRank {
+        param([string]$Target)
+
+        if ([string]::IsNullOrWhiteSpace($Target)) {
+            return [int]::MaxValue
+        }
+
+        $index = $uiState.RecentTaildropTargets.IndexOf($Target)
+        if ($index -lt 0) {
+            return [int]::MaxValue
+        }
+
+        return [int]$index
+    }
+
+    function Register-RecentTaildropTarget {
+        param([string]$Target)
+
+        if ([string]::IsNullOrWhiteSpace($Target)) {
+            return
+        }
+
+        [void]$uiState.RecentTaildropTargets.Remove($Target)
+        [void]$uiState.RecentTaildropTargets.Insert(0, $Target)
+
+        while ($uiState.RecentTaildropTargets.Count -gt 30) {
+            $uiState.RecentTaildropTargets.RemoveAt($uiState.RecentTaildropTargets.Count - 1)
+        }
+    }
+
+    function Sync-QuickSendItems {
+        $selectedTarget = if ($quickSendList.SelectedItem) { [string]$quickSendList.SelectedItem.TaildropTarget } else { "" }
+        $orderedPeers = @(
+            $peerItems |
+                Where-Object { $_.TaildropOnline -and $_.TaildropTarget } |
+                Sort-Object `
+                    @{ Expression = { Get-RecentTaildropRank -Target ([string]$_.TaildropTarget) }; Ascending = $true }, `
+                    @{ Expression = { [string]$_.Name }; Ascending = $true }
+        )
+        $quickSendItems.Clear()
+        foreach ($peer in $orderedPeers) {
+            [void]$quickSendItems.Add($peer)
+        }
+
+        if ($selectedTarget) {
+            $restored = $quickSendItems | Where-Object { $_.TaildropTarget -eq $selectedTarget } | Select-Object -First 1
+            if ($restored) {
+                $quickSendList.SelectedItem = $restored
+                $uiState.LastQuickSendTarget = $restored
+            }
+        }
+        elseif ($quickSendItems.Count -eq 0) {
+            $quickSendList.UnselectAll()
+            $uiState.LastQuickSendTarget = $null
+        }
+
+        Update-QuickSendEmptyState
+    }
+
+    function Update-QuickSendStatus {
+        $fileCount = @($uiState.PendingQuickSendFiles).Count
+        if ($fileCount -gt 0) {
+            $quickSendSubtitleText.Text = "Drag onto an online device below or click a row to send."
+            $quickSendStatusText.Text = "Ready to send $fileCount file(s)."
+        }
+        elseif ($quickSendItems.Count -gt 0) {
+            $quickSendSubtitleText.Text = "Drag files into the drop edge, then onto a device."
+            $quickSendStatusText.Text = "Online devices are ready for Taildrop."
+        }
+        else {
+            $quickSendSubtitleText.Text = "The panel appears when files reach the drop edge."
+            $quickSendStatusText.Text = "No online devices are ready yet."
+        }
+    }
+
+    function Show-QuickSendPanel {
+        param([bool]$ForDrag = $false)
+
+        Sync-QuickSendItems
+        Update-QuickSendStatus
+        Update-DropSurfaceLayout
+        $uiState.QuickSendShowingForDrag = $ForDrag
+        $uiState.QuickSendHideAt = $null
+        $quickSendHideTimer.Stop()
+        if (-not $quickSendWindow.IsVisible) {
+            $quickSendWindow.Show()
+        }
+        $quickSendWindow.Topmost = $true
+        $quickSendWindow.Activate() | Out-Null
+        $quickSendList.Focus() | Out-Null
+        $uiState.QuickSendVisible = $true
+    }
+
+    function Hide-QuickSendPanel {
+        $quickSendHideTimer.Stop()
+        $uiState.QuickSendHideAt = $null
+        $uiState.QuickSendShowingForDrag = $false
+        $uiState.LastQuickSendTarget = $null
+        $quickSendList.UnselectAll()
+        if ($quickSendWindow.IsVisible) {
+            $quickSendWindow.Hide()
+        }
+        $uiState.QuickSendVisible = $false
+    }
+
+    function Schedule-QuickSendHide {
+        param([int]$DelayMs = 260)
+
+        $uiState.QuickSendHideAt = [DateTime]::UtcNow.AddMilliseconds($DelayMs)
+        if (-not $quickSendHideTimer.IsEnabled) {
+            $quickSendHideTimer.Start()
+        }
+    }
+
+    function Cancel-QuickSendHide {
+        $uiState.QuickSendHideAt = $null
+        $quickSendHideTimer.Stop()
+    }
+
+    function Get-ListDropRow {
+        param(
+            [Parameter(Mandatory)]
+            $ListControl,
+            [System.Windows.Point]$Position
+        )
+
+        $element = $ListControl.InputHitTest($Position)
+        if (-not $element) {
+            return $null
+        }
+
+        $row = Find-VisualParent -Element $element -TypeName "ListBoxItem"
+        if (-not $row) {
+            return $null
+        }
+
+        return $row.Content
+    }
+
+    function Get-NearestItemsControlRow {
+        param(
+            [Parameter(Mandatory)]
+            $ItemsControl,
+            [System.Windows.Point]$Position,
+            [double]$MaxSnapDistance = 22.0
+        )
+
+        $generator = $ItemsControl.ItemContainerGenerator
+        if (-not $generator) {
+            return $null
+        }
+
+        $closestItem = $null
+        $closestDistance = [double]::PositiveInfinity
+        foreach ($item in @($ItemsControl.Items)) {
+            $container = $generator.ContainerFromItem($item)
+            if (-not $container) {
+                continue
+            }
+
+            try {
+                $origin = $container.TranslatePoint((New-Object System.Windows.Point(0, 0)), $ItemsControl)
+            }
+            catch {
+                continue
+            }
+
+            $height = [Math]::Max(0.0, [double]$container.ActualHeight)
+            $top = [double]$origin.Y
+            $bottom = $top + $height
+            if ($Position.Y -ge $top -and $Position.Y -le $bottom) {
+                return $item
+            }
+
+            $center = $top + ($height / 2.0)
+            $distance = [Math]::Abs([double]$Position.Y - $center)
+            if ($distance -lt $closestDistance) {
+                $closestDistance = $distance
+                $closestItem = $item
+            }
+        }
+
+        if ($closestDistance -le $MaxSnapDistance) {
+            return $closestItem
+        }
+
+        return $null
+    }
+
     function Get-PeerDropRow {
         param([System.Windows.Point]$Position)
 
@@ -766,10 +1418,126 @@ function Start-TailscaleTrayUi {
 
         $row = Find-VisualParent -Element $element -TypeName "DataGridRow"
         if (-not $row) {
-            return $null
+            return (Get-NearestItemsControlRow -ItemsControl $peerGrid -Position $Position)
         }
 
         return $row.Item
+    }
+
+    function Get-QuickSendDropRow {
+        param([System.Windows.Point]$Position)
+        $row = Get-ListDropRow -ListControl $quickSendList -Position $Position
+        if ($row) {
+            return $row
+        }
+
+        return (Get-NearestItemsControlRow -ItemsControl $quickSendList -Position $Position)
+    }
+
+    function Get-TaildropTargetKey {
+        param($Row)
+
+        if (-not $Row) {
+            return ""
+        }
+
+        return [string]$Row.TaildropTarget
+    }
+
+    function Restore-PeerDragSelection {
+        if ([string]::IsNullOrWhiteSpace($uiState.LastDragPeerTargetKey)) {
+            return
+        }
+
+        $match = $peerItems | Where-Object { ([string]$_.TaildropTarget) -eq $uiState.LastDragPeerTargetKey } | Select-Object -First 1
+        if ($match) {
+            $peerGrid.SelectedItem = $match
+            $uiState.LastDragPeerTarget = $match
+        }
+    }
+
+    function Send-QuickSendSelection {
+        param($TargetRow)
+
+        $files = @($uiState.PendingQuickSendFiles)
+        if ($files.Count -eq 0) {
+            return
+        }
+
+        if (-not $TargetRow -or -not $TargetRow.TaildropTarget -or -not $TargetRow.TaildropOnline) {
+            return
+        }
+
+        Start-FileSend -Files $files -Target $TargetRow.TaildropTarget -DisplayName $TargetRow.TaildropDisplayName
+    }
+
+    function Get-QuickSendScrollViewer {
+        if (-not $quickSendList) {
+            return $null
+        }
+
+        $children = [System.Collections.Generic.Queue[System.Windows.DependencyObject]]::new()
+        $children.Enqueue($quickSendList)
+        while ($children.Count -gt 0) {
+            $current = $children.Dequeue()
+            if ($current -is [System.Windows.Controls.ScrollViewer]) {
+                return $current
+            }
+
+            $count = [System.Windows.Media.VisualTreeHelper]::GetChildrenCount($current)
+            for ($i = 0; $i -lt $count; $i++) {
+                $children.Enqueue([System.Windows.Media.VisualTreeHelper]::GetChild($current, $i))
+            }
+        }
+
+        return $null
+    }
+
+    function Handle-QuickSendMouseWheel {
+        param([int]$Delta)
+
+        $scrollViewer = Get-QuickSendScrollViewer
+        if (-not $scrollViewer) {
+            return
+        }
+
+        $steps = [Math]::Max(1, [Math]::Abs([int]$Delta) / 120)
+        for ($i = 0; $i -lt $steps; $i++) {
+            if ($Delta -lt 0) {
+                $scrollViewer.LineDown()
+            }
+            elseif ($Delta -gt 0) {
+                $scrollViewer.LineUp()
+            }
+        }
+    }
+
+    function Process-GlobalInputState {
+        if (-not ("TailscaleStatusGlobalMouseMonitor" -as [type])) {
+            return
+        }
+
+        $wheelDelta = [TailscaleStatusGlobalMouseMonitor]::ConsumeWheelDelta()
+        if ($uiState.QuickSendVisible -and $wheelDelta -ne 0) {
+            Handle-QuickSendMouseWheel -Delta $wheelDelta
+        }
+
+        $workArea = [System.Windows.SystemParameters]::WorkArea
+        $pointerX = [double][TailscaleStatusGlobalMouseMonitor]::LastX
+        $pointerY = [double][TailscaleStatusGlobalMouseMonitor]::LastY
+        $leftDown = [bool][TailscaleStatusGlobalMouseMonitor]::LeftButtonDown
+
+        $activationWidth = 220.0
+        $activationHeight = 220.0
+        $nearBottomRight = (
+            $pointerX -ge ($workArea.Right - $activationWidth) -and
+            $pointerX -le $workArea.Right -and
+            $pointerY -ge ($workArea.Bottom - $activationHeight) -and
+            $pointerY -le $workArea.Bottom
+        )
+
+        $shouldExpand = $uiState.QuickSendVisible -or ($leftDown -and $nearBottomRight)
+        Set-DropZoneExpanded -Expanded $shouldExpand
     }
 
     function Reset-FileSendState {
@@ -825,7 +1593,13 @@ function Start-TailscaleTrayUi {
         $fileSendState.StderrTask = $process.StandardError.ReadToEndAsync()
         $fileSendState.Target = $DisplayName
         $fileSendState.FileCount = $Files.Count
+        Register-RecentTaildropTarget -Target $Target
+        Sync-QuickSendItems
         $fileSendPollTimer.Start()
+        $uiState.PendingQuickSendFiles = @()
+        Update-QuickSendStatus
+        Hide-QuickSendPanel
+        Set-DropZoneVisualState -State "idle"
 
         $notifyIcon.BalloonTipTitle = "Tailscale Status"
         $notifyIcon.BalloonTipText = "Sending $($Files.Count) file(s) to $DisplayName..."
@@ -881,6 +1655,24 @@ function Start-TailscaleTrayUi {
                 $completedProcess.Dispose()
             }
         }
+    })
+
+    $quickSendHideTimer.Add_Tick({
+        if (-not $uiState.QuickSendHideAt) {
+            $quickSendHideTimer.Stop()
+            return
+        }
+
+        if ([DateTime]::UtcNow -lt $uiState.QuickSendHideAt) {
+            return
+        }
+
+        Hide-QuickSendPanel
+        Set-DropZoneVisualState -State "idle"
+    })
+
+    $globalInputTimer.Add_Tick({
+        Process-GlobalInputState
     })
 
     function Set-ProgressBarsVisible {
@@ -980,6 +1772,9 @@ function Start-TailscaleTrayUi {
             foreach ($row in @($Snapshot.Rows)) {
                 [void]$peerItems.Add((New-PeerDisplayRow -Row $row))
             }
+            Restore-PeerDragSelection
+            Sync-QuickSendItems
+            Update-QuickSendStatus
         }
 
         if ($UpdateRelays -and $Snapshot -and $Snapshot.PSObject -and $Snapshot.PSObject.Properties["NetcheckRows"]) {
@@ -1330,6 +2125,9 @@ function Start-TailscaleTrayUi {
         $peerRow.Endpoint = $endpoint
 
         $peerItems[$PingJob.RowIndex] = (New-PeerDisplayRow -Row $peerRow)
+        Restore-PeerDragSelection
+        Sync-QuickSendItems
+        Update-QuickSendStatus
     }
 
     function Stop-AllRefreshProcesses {
@@ -1859,6 +2657,148 @@ function Start-TailscaleTrayUi {
         }
     })
 
+    $dropZoneWindow.Add_DragOver({
+        param($sender, [System.Windows.DragEventArgs]$eventArgs)
+
+        if (-not $eventArgs.Data.GetDataPresent([System.Windows.DataFormats]::FileDrop)) {
+            Set-DropZoneVisualState -State "idle"
+            $eventArgs.Effects = [System.Windows.DragDropEffects]::None
+            $eventArgs.Handled = $true
+            return
+        }
+
+        $uiState.PendingQuickSendFiles = @($eventArgs.Data.GetData([System.Windows.DataFormats]::FileDrop))
+        Cancel-QuickSendHide
+        Show-QuickSendPanel -ForDrag $true
+        Set-DropZoneVisualState -State "active"
+        $eventArgs.Effects = [System.Windows.DragDropEffects]::Copy
+        $eventArgs.Handled = $true
+    })
+
+    $dropZoneWindow.Add_DragLeave({
+        param($sender, [System.Windows.DragEventArgs]$eventArgs)
+        Set-DropZoneVisualState -State "ready"
+        if ($uiState.QuickSendShowingForDrag) {
+            Schedule-QuickSendHide -DelayMs 240
+        }
+    })
+
+    $dropZoneWindow.Add_Drop({
+        param($sender, [System.Windows.DragEventArgs]$eventArgs)
+        Set-DropZoneVisualState -State "idle"
+        if ($uiState.QuickSendShowingForDrag) {
+            Schedule-QuickSendHide -DelayMs 120
+        }
+        $eventArgs.Handled = $true
+    })
+
+    $quickSendWindow.Add_DragOver({
+        param($sender, [System.Windows.DragEventArgs]$eventArgs)
+
+        if (-not $eventArgs.Data.GetDataPresent([System.Windows.DataFormats]::FileDrop)) {
+            $eventArgs.Effects = [System.Windows.DragDropEffects]::None
+            $eventArgs.Handled = $true
+            return
+        }
+
+        $uiState.PendingQuickSendFiles = @($eventArgs.Data.GetData([System.Windows.DataFormats]::FileDrop))
+        Cancel-QuickSendHide
+        Show-QuickSendPanel -ForDrag $true
+        Set-DropZoneVisualState -State "ready"
+        $eventArgs.Effects = [System.Windows.DragDropEffects]::Copy
+        $eventArgs.Handled = $true
+    })
+
+    $quickSendWindow.Add_DragLeave({
+        param($sender, [System.Windows.DragEventArgs]$eventArgs)
+        if ($uiState.QuickSendShowingForDrag) {
+            Schedule-QuickSendHide -DelayMs 240
+        }
+    })
+
+    $quickSendList.Add_DragOver({
+        param($sender, [System.Windows.DragEventArgs]$eventArgs)
+
+        if (-not $eventArgs.Data.GetDataPresent([System.Windows.DataFormats]::FileDrop)) {
+            $eventArgs.Effects = [System.Windows.DragDropEffects]::None
+            $eventArgs.Handled = $true
+            return
+        }
+
+        $uiState.PendingQuickSendFiles = @($eventArgs.Data.GetData([System.Windows.DataFormats]::FileDrop))
+        Cancel-QuickSendHide
+        $position = $eventArgs.GetPosition($quickSendList)
+        $targetRow = Get-QuickSendDropRow -Position $position
+        if (-not $targetRow -or -not $targetRow.TaildropTarget -or -not $targetRow.TaildropOnline) {
+            $eventArgs.Effects = if ($quickSendItems.Count -gt 0) { [System.Windows.DragDropEffects]::Copy } else { [System.Windows.DragDropEffects]::None }
+            $eventArgs.Handled = $true
+            return
+        }
+
+        if ($uiState.LastQuickSendTarget -ne $targetRow) {
+            $quickSendList.SelectedItem = $targetRow
+            $uiState.LastQuickSendTarget = $targetRow
+        }
+        $eventArgs.Effects = [System.Windows.DragDropEffects]::Copy
+        $eventArgs.Handled = $true
+    })
+
+    $quickSendList.Add_DragLeave({
+        param($sender, [System.Windows.DragEventArgs]$eventArgs)
+        $eventArgs.Handled = $true
+    })
+
+    $quickSendList.Add_Drop({
+        param($sender, [System.Windows.DragEventArgs]$eventArgs)
+
+        try {
+            if (-not $eventArgs.Data.GetDataPresent([System.Windows.DataFormats]::FileDrop)) {
+                return
+            }
+
+            $uiState.PendingQuickSendFiles = @($eventArgs.Data.GetData([System.Windows.DataFormats]::FileDrop))
+            $position = $eventArgs.GetPosition($quickSendList)
+            $targetRow = Get-QuickSendDropRow -Position $position
+            Send-QuickSendSelection -TargetRow $targetRow
+        }
+        finally {
+            $quickSendList.UnselectAll()
+            $uiState.LastQuickSendTarget = $null
+            $eventArgs.Handled = $true
+        }
+    })
+
+    $quickSendList.Add_MouseDoubleClick({
+        param($sender, $eventArgs)
+        if ($quickSendList.SelectedItem) {
+            Send-QuickSendSelection -TargetRow $quickSendList.SelectedItem
+        }
+    })
+
+    $quickSendList.Add_PreviewMouseWheel({
+        param($sender, [System.Windows.Input.MouseWheelEventArgs]$eventArgs)
+        Handle-QuickSendMouseWheel -Delta ([int]$eventArgs.Delta)
+        $eventArgs.Handled = $true
+    })
+
+    $quickSendList.Add_MouseWheel({
+        param($sender, [System.Windows.Input.MouseWheelEventArgs]$eventArgs)
+        Handle-QuickSendMouseWheel -Delta ([int]$eventArgs.Delta)
+        $eventArgs.Handled = $true
+    })
+
+    $quickSendWindow.Add_PreviewMouseWheel({
+        param($sender, [System.Windows.Input.MouseWheelEventArgs]$eventArgs)
+        Handle-QuickSendMouseWheel -Delta ([int]$eventArgs.Delta)
+        $eventArgs.Handled = $true
+    })
+
+    $quickSendWindow.Add_MouseWheel({
+        param($sender, [System.Windows.Input.MouseWheelEventArgs]$eventArgs)
+        Handle-QuickSendMouseWheel -Delta ([int]$eventArgs.Delta)
+        $eventArgs.Handled = $true
+    })
+
     $peerGrid.Add_DragOver({
         param($sender, [System.Windows.DragEventArgs]$eventArgs)
 
@@ -1871,18 +2811,28 @@ function Start-TailscaleTrayUi {
         $position = $eventArgs.GetPosition($peerGrid)
         $targetRow = Get-PeerDropRow -Position $position
         if (-not $targetRow -or -not $targetRow.TaildropTarget -or -not $targetRow.TaildropOnline) {
-            if ($uiState.LastDragPeerTarget) {
-                $peerGrid.UnselectAll()
-                $uiState.LastDragPeerTarget = $null
+            $isInsidePeerGrid = (
+                $position.X -ge 0.0 -and
+                $position.Y -ge 0.0 -and
+                $position.X -le [Math]::Max(0.0, [double]$peerGrid.ActualWidth) -and
+                $position.Y -le [Math]::Max(0.0, [double]$peerGrid.ActualHeight)
+            )
+            if ($isInsidePeerGrid -and -not [string]::IsNullOrWhiteSpace($uiState.LastDragPeerTargetKey)) {
+                Restore-PeerDragSelection
+                $eventArgs.Effects = [System.Windows.DragDropEffects]::Copy
+                $eventArgs.Handled = $true
+                return
             }
             $eventArgs.Effects = [System.Windows.DragDropEffects]::None
             $eventArgs.Handled = $true
             return
         }
 
-        if ($uiState.LastDragPeerTarget -ne $targetRow) {
+        $targetKey = Get-TaildropTargetKey -Row $targetRow
+        if ($uiState.LastDragPeerTargetKey -ne $targetKey) {
             $peerGrid.SelectedItem = $targetRow
             $uiState.LastDragPeerTarget = $targetRow
+            $uiState.LastDragPeerTargetKey = $targetKey
         }
         $eventArgs.Effects = [System.Windows.DragDropEffects]::Copy
         $eventArgs.Handled = $true
@@ -1893,6 +2843,7 @@ function Start-TailscaleTrayUi {
         if (-not $peerGrid.IsMouseOver) {
             $peerGrid.UnselectAll()
             $uiState.LastDragPeerTarget = $null
+            $uiState.LastDragPeerTargetKey = ""
         }
     })
 
@@ -1921,6 +2872,7 @@ function Start-TailscaleTrayUi {
         finally {
             $peerGrid.UnselectAll()
             $uiState.LastDragPeerTarget = $null
+            $uiState.LastDragPeerTargetKey = ""
             $eventArgs.Handled = $true
         }
     })
@@ -1941,6 +2893,21 @@ function Start-TailscaleTrayUi {
         $refreshPollTimer.Stop()
         $relayAnimationTimer.Stop()
         $fileSendPollTimer.Stop()
+        $quickSendHideTimer.Stop()
+        $globalInputTimer.Stop()
+        if ($quickSendWindow.IsVisible) {
+            $quickSendWindow.Hide()
+        }
+        if ($dropZoneWindow.IsVisible) {
+            $dropZoneWindow.Hide()
+        }
+        if ("TailscaleStatusGlobalMouseMonitor" -as [type]) {
+            try {
+                [TailscaleStatusGlobalMouseMonitor]::Stop()
+            }
+            catch {
+            }
+        }
         $notifyIcon.Visible = $false
         Stop-AllRefreshProcesses
         if ($fileSendState.Process -and -not $fileSendState.Process.HasExited) {
@@ -1988,11 +2955,32 @@ function Start-TailscaleTrayUi {
         }
     })
 
+    $quickSendWindow.Add_SourceInitialized({
+        Update-DropSurfaceLayout
+    })
+
+    $dropZoneWindow.Add_SourceInitialized({
+        Update-DropSurfaceLayout
+    })
+
     $window.Add_ContentRendered({
         Set-ProgressBarsVisible -Visible $false
         Set-PeerProgress -Completed 0 -Total 0
         Set-RelayProgressState -State "idle"
         Set-ProgressBarsVisible -Visible $false
+        Update-DropSurfaceLayout
+        Set-DropZoneVisualState -State "idle"
+        if ("TailscaleStatusGlobalMouseMonitor" -as [type]) {
+            try {
+                [TailscaleStatusGlobalMouseMonitor]::Start()
+                $globalInputTimer.Start()
+            }
+            catch {
+            }
+        }
+        if (-not $dropZoneWindow.IsVisible) {
+            $dropZoneWindow.Show()
+        }
         Invoke-Refresh -ShowErrorDialog $false -FastSnapshot $true
     })
 
