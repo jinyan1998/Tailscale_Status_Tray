@@ -45,11 +45,12 @@ The UI is split into three main areas:
 
 ### Drag-and-Drop File Sending
 
-Inside the `Peers` table:
+Drag files to the top edge of the screen to trigger the quick send panel. The panel appears at the top center. Move the mouse to the panel and hover over an online device to select it, then release to send.
 
-- Drag one or more files onto an online device row
-- Release the mouse
-- The app will run:
+- Drag files across the top edge of the screen
+- A panel pops up at the top center showing online devices
+- Hover over a device to select it as the target
+- Release the mouse to send via Taildrop
 
 ```powershell
 tailscale file cp <files...> <target>:
@@ -57,10 +58,12 @@ tailscale file cp <files...> <target>:
 
 Notes:
 
+- The drop zone is a thin strip along the top edge, with 1/5 margin on each side
 - The target device must be online
 - Taildrop must be enabled for your tailnet
 - The target must be recognized by the Tailscale CLI
 - Only one file transfer is allowed at a time
+- The panel closes 0.5 seconds after the mouse leaves it
 
 ### Run
 
@@ -197,11 +200,12 @@ Key files:
 
 ### 文件拖放发送
 
-在 `Peers` 表中：
+将文件拖到屏幕顶部边缘即可触发快速发送面板。面板会出现在屏幕顶部居中位置，将鼠标移到面板上悬停在在线设备上即可选中目标，松开鼠标即可发送。
 
-- 将文件拖到某个在线设备所在行
-- 松开鼠标
-- 程序会自动调用：
+- 将文件拖到屏幕顶部边缘
+- 面板会出现在屏幕顶部居中位置，显示在线设备列表
+- 将鼠标移到面板上，悬停在某个设备上即可选中为目标
+- 松开鼠标即可通过 Taildrop 发送
 
 ```powershell
 tailscale file cp <files...> <target>:
@@ -209,10 +213,12 @@ tailscale file cp <files...> <target>:
 
 注意事项：
 
+- 热区位于屏幕顶部边缘，左右各留 1/5 边距
 - 目标设备必须在线
 - Taildrop 必须在你的 Tailnet 中启用
 - 只能发送到当前 CLI 可识别的 Taildrop 目标
 - 同一时间只允许一个发送任务
+- 鼠标移出面板后 0.5 秒自动关闭
 
 ### 运行方式
 

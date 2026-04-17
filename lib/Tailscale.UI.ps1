@@ -756,9 +756,9 @@ function Start-TailscaleTrayUi {
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Taildrop Quick Send"
         Width="360"
-        Height="500"
+        Height="750"
         MinWidth="360"
-        MinHeight="360"
+        MinHeight="540"
         WindowStyle="None"
         ResizeMode="NoResize"
         AllowsTransparency="True"
@@ -933,8 +933,8 @@ function Start-TailscaleTrayUi {
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Taildrop Drop Edge"
-        Width="14"
-        Height="164"
+        Width="3000"
+        Height="2"
         WindowStyle="None"
         ResizeMode="NoResize"
         AllowsTransparency="True"
@@ -1069,6 +1069,7 @@ function Start-TailscaleTrayUi {
         QuickSendVisible = $false
         QuickSendHideAt = $null
         QuickSendShowingForDrag = $false
+        IsInQuickSendDrag = $false
         RecentTaildropTargets = (New-Object System.Collections.ArrayList)
         QuickSendWindowSource = $null
         QuickSendMouseWheelHook = $null
@@ -1179,22 +1180,19 @@ function Start-TailscaleTrayUi {
 
     function Update-DropSurfaceLayout {
         $workArea = [System.Windows.SystemParameters]::WorkArea
-        $edgeWidth = if ($uiState.DropZoneExpanded) { 118.0 } else { 14.0 }
-        $edgeHeight = if ($uiState.DropZoneExpanded) { 184.0 } else { 164.0 }
-        $edgeRightMargin = 10.0
-        $edgeBottomMargin = 12.0
+        $edgeWidth = $workArea.Right - $workArea.Left
+        $edgeHeight = 2.0
+        $edgeLeftOffset = ($workArea.Right - $workArea.Left) * 0.2
 
-        $dropZoneWindow.Width = $edgeWidth
+        $dropZoneWindow.Width = $edgeWidth - ($edgeLeftOffset * 2)
         $dropZoneWindow.Height = $edgeHeight
-        $dropZoneWindow.Left = [Math]::Max($workArea.Left, $workArea.Right - $edgeWidth - $edgeRightMargin)
-        $dropZoneWindow.Top = [Math]::Max($workArea.Top, $workArea.Bottom - $edgeHeight - $edgeBottomMargin)
+        $dropZoneWindow.Left = $workArea.Left + $edgeLeftOffset
+        $dropZoneWindow.Top = $workArea.Top
 
         $panelWidth = [double]$quickSendWindow.Width
         $panelHeight = [double]$quickSendWindow.Height
-        $panelRightMargin = 28.0
-        $panelBottomMargin = 24.0
-        $quickSendWindow.Left = [Math]::Max($workArea.Left + 12.0, $workArea.Right - $panelWidth - $panelRightMargin)
-        $quickSendWindow.Top = [Math]::Max($workArea.Top + 12.0, $workArea.Bottom - $panelHeight - $panelBottomMargin)
+        $quickSendWindow.Left = $workArea.Left + (($workArea.Right - $workArea.Left) - $panelWidth) / 2
+        $quickSendWindow.Top = $workArea.Top + 4.0
     }
 
     function Set-DropZoneExpanded {
@@ -1527,16 +1525,9 @@ function Start-TailscaleTrayUi {
         $pointerY = [double][TailscaleStatusGlobalMouseMonitor]::LastY
         $leftDown = [bool][TailscaleStatusGlobalMouseMonitor]::LeftButtonDown
 
-        $activationWidth = 220.0
-        $activationHeight = 220.0
-        $nearBottomRight = (
-            $pointerX -ge ($workArea.Right - $activationWidth) -and
-            $pointerX -le $workArea.Right -and
-            $pointerY -ge ($workArea.Bottom - $activationHeight) -and
-            $pointerY -le $workArea.Bottom
-        )
+        $nearTopEdge = $pointerY -le ($workArea.Top + 2)
 
-        $shouldExpand = $uiState.QuickSendVisible -or ($leftDown -and $nearBottomRight)
+        $shouldExpand = $uiState.QuickSendVisible -or $nearTopEdge
         Set-DropZoneExpanded -Expanded $shouldExpand
     }
 
@@ -1598,7 +1589,6 @@ function Start-TailscaleTrayUi {
         $fileSendPollTimer.Start()
         $uiState.PendingQuickSendFiles = @()
         Update-QuickSendStatus
-        Hide-QuickSendPanel
         Set-DropZoneVisualState -State "idle"
 
         $notifyIcon.BalloonTipTitle = "Tailscale Status"
@@ -2668,8 +2658,9 @@ function Start-TailscaleTrayUi {
         }
 
         $uiState.PendingQuickSendFiles = @($eventArgs.Data.GetData([System.Windows.DataFormats]::FileDrop))
-        Cancel-QuickSendHide
-        Show-QuickSendPanel -ForDrag $true
+        if (-not $uiState.QuickSendVisible) {
+            Show-QuickSendPanel -ForDrag $true
+        }
         Set-DropZoneVisualState -State "active"
         $eventArgs.Effects = [System.Windows.DragDropEffects]::Copy
         $eventArgs.Handled = $true
@@ -2678,16 +2669,13 @@ function Start-TailscaleTrayUi {
     $dropZoneWindow.Add_DragLeave({
         param($sender, [System.Windows.DragEventArgs]$eventArgs)
         Set-DropZoneVisualState -State "ready"
-        if ($uiState.QuickSendShowingForDrag) {
-            Schedule-QuickSendHide -DelayMs 240
-        }
     })
 
     $dropZoneWindow.Add_Drop({
         param($sender, [System.Windows.DragEventArgs]$eventArgs)
         Set-DropZoneVisualState -State "idle"
         if ($uiState.QuickSendShowingForDrag) {
-            Schedule-QuickSendHide -DelayMs 120
+            Schedule-QuickSendHide -DelayMs 500
         }
         $eventArgs.Handled = $true
     })
@@ -2703,7 +2691,9 @@ function Start-TailscaleTrayUi {
 
         $uiState.PendingQuickSendFiles = @($eventArgs.Data.GetData([System.Windows.DataFormats]::FileDrop))
         Cancel-QuickSendHide
-        Show-QuickSendPanel -ForDrag $true
+        if (-not $uiState.QuickSendVisible) {
+            Show-QuickSendPanel -ForDrag $true
+        }
         Set-DropZoneVisualState -State "ready"
         $eventArgs.Effects = [System.Windows.DragDropEffects]::Copy
         $eventArgs.Handled = $true
@@ -2712,7 +2702,7 @@ function Start-TailscaleTrayUi {
     $quickSendWindow.Add_DragLeave({
         param($sender, [System.Windows.DragEventArgs]$eventArgs)
         if ($uiState.QuickSendShowingForDrag) {
-            Schedule-QuickSendHide -DelayMs 240
+            Schedule-QuickSendHide -DelayMs 500
         }
     })
 
@@ -2727,6 +2717,9 @@ function Start-TailscaleTrayUi {
 
         $uiState.PendingQuickSendFiles = @($eventArgs.Data.GetData([System.Windows.DataFormats]::FileDrop))
         Cancel-QuickSendHide
+        if (-not $uiState.QuickSendVisible) {
+            Show-QuickSendPanel -ForDrag $true
+        }
         $position = $eventArgs.GetPosition($quickSendList)
         $targetRow = Get-QuickSendDropRow -Position $position
         if (-not $targetRow -or -not $targetRow.TaildropTarget -or -not $targetRow.TaildropOnline) {
@@ -2745,6 +2738,7 @@ function Start-TailscaleTrayUi {
 
     $quickSendList.Add_DragLeave({
         param($sender, [System.Windows.DragEventArgs]$eventArgs)
+        Schedule-QuickSendHide -DelayMs 500
         $eventArgs.Handled = $true
     })
 
@@ -2753,13 +2747,19 @@ function Start-TailscaleTrayUi {
 
         try {
             if (-not $eventArgs.Data.GetDataPresent([System.Windows.DataFormats]::FileDrop)) {
+                Schedule-QuickSendHide -DelayMs 500
                 return
             }
 
             $uiState.PendingQuickSendFiles = @($eventArgs.Data.GetData([System.Windows.DataFormats]::FileDrop))
             $position = $eventArgs.GetPosition($quickSendList)
             $targetRow = Get-QuickSendDropRow -Position $position
+            if (-not $targetRow -or -not $targetRow.TaildropTarget -or -not $targetRow.TaildropOnline) {
+                Schedule-QuickSendHide -DelayMs 500
+                return
+            }
             Send-QuickSendSelection -TargetRow $targetRow
+            Schedule-QuickSendHide -DelayMs 500
         }
         finally {
             $quickSendList.UnselectAll()
