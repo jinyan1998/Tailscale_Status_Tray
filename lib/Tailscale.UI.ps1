@@ -193,13 +193,18 @@ public static class TailscaleStatusGlobalMouseMonitor
     private const int WM_LBUTTONDOWN = 0x0201;
     private const int WM_LBUTTONUP = 0x0202;
     private const int WM_MOUSEWHEEL = 0x020A;
+    private const int DragThresholdSquared = 196;
 
     private static IntPtr _hookHandle = IntPtr.Zero;
     private static HookProc _hookProc = HookCallback;
     private static readonly object _sync = new object();
     private static bool _leftButtonDown;
+    private static bool _dragGestureActive;
+    private static bool _releasePending;
     private static int _lastX;
     private static int _lastY;
+    private static int _dragStartX;
+    private static int _dragStartY;
     private static int _wheelDelta;
 
     public static bool LeftButtonDown
@@ -215,6 +220,11 @@ public static class TailscaleStatusGlobalMouseMonitor
     public static int LastY
     {
         get { lock (_sync) { return _lastY; } }
+    }
+
+    public static bool DragGestureActive
+    {
+        get { lock (_sync) { return _dragGestureActive; } }
     }
 
     public static void Start()
@@ -252,6 +262,8 @@ public static class TailscaleStatusGlobalMouseMonitor
             _hookHandle = IntPtr.Zero;
             _wheelDelta = 0;
             _leftButtonDown = false;
+            _dragGestureActive = false;
+            _releasePending = false;
         }
     }
 
@@ -262,6 +274,16 @@ public static class TailscaleStatusGlobalMouseMonitor
             int delta = _wheelDelta;
             _wheelDelta = 0;
             return delta;
+        }
+    }
+
+    public static bool ConsumeRelease()
+    {
+        lock (_sync)
+        {
+            bool released = _releasePending;
+            _releasePending = false;
+            return released;
         }
     }
 
@@ -279,15 +301,31 @@ public static class TailscaleStatusGlobalMouseMonitor
                 if (message == WM_LBUTTONDOWN)
                 {
                     _leftButtonDown = true;
+                    _dragGestureActive = false;
+                    _releasePending = false;
+                    _dragStartX = data.pt.x;
+                    _dragStartY = data.pt.y;
                 }
                 else if (message == WM_LBUTTONUP)
                 {
                     _leftButtonDown = false;
+                    _dragGestureActive = false;
+                    _releasePending = true;
                 }
                 else if (message == WM_MOUSEWHEEL)
                 {
                     short wheel = unchecked((short)((data.mouseData >> 16) & 0xFFFF));
                     _wheelDelta += wheel;
+                }
+                else if (message == WM_MOUSEMOVE && _leftButtonDown)
+                {
+                    int dx = data.pt.x - _dragStartX;
+                    int dy = data.pt.y - _dragStartY;
+                    int distanceSquared = (dx * dx) + (dy * dy);
+                    if (distanceSquared >= DragThresholdSquared)
+                    {
+                        _dragGestureActive = true;
+                    }
                 }
             }
         }
@@ -334,6 +372,23 @@ public static class TailscaleStatusGlobalMouseMonitor
     }
 }
 
+function Ensure-InputNativeMethods {
+    try {
+        if (-not ("TailscaleStatusInputNativeMethods" -as [type])) {
+            Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+public static class TailscaleStatusInputNativeMethods
+{
+    [DllImport("user32.dll")]
+    public static extern short GetAsyncKeyState(int vKey);
+}
+'@
+        }
+    }
+    catch {
+    }
+}
+
 function Get-AppIconPath {
     if (-not $PSScriptRoot) {
         return $null
@@ -365,6 +420,7 @@ function Start-TailscaleTrayUi {
 
     $script:isRefreshing = $false
     Ensure-AppUserModelId -AppUserModelId "syncccc.tailscalestatus.tray"
+    Ensure-InputNativeMethods
     Ensure-GlobalMouseMonitorType
 
     [xml]$xaml = @"
@@ -764,7 +820,7 @@ function Start-TailscaleTrayUi {
         AllowsTransparency="True"
         Background="Transparent"
         ShowInTaskbar="False"
-        ShowActivated="True"
+        ShowActivated="False"
         Topmost="True"
         SnapsToDevicePixels="True"
         UseLayoutRounding="True">
@@ -1178,6 +1234,14 @@ function Start-TailscaleTrayUi {
         }
     }
 
+    function Test-ControlKeyDown {
+        if (-not ("TailscaleStatusInputNativeMethods" -as [type])) {
+            return $false
+        }
+
+        return (([TailscaleStatusInputNativeMethods]::GetAsyncKeyState(0x11) -band 0x8000) -ne 0)
+    }
+
     function Update-DropSurfaceLayout {
         $workArea = [System.Windows.SystemParameters]::WorkArea
         $edgeWidth = $workArea.Right - $workArea.Left
@@ -1192,24 +1256,21 @@ function Start-TailscaleTrayUi {
         $panelWidth = [double]$quickSendWindow.Width
         $panelHeight = [double]$quickSendWindow.Height
         $quickSendWindow.Left = $workArea.Left + (($workArea.Right - $workArea.Left) - $panelWidth) / 2
-        $quickSendWindow.Top = $workArea.Top + 4.0
+        $quickSendWindow.Top = $workArea.Top + (($workArea.Bottom - $workArea.Top) - $panelHeight) / 2
+    }
+
+    function Hide-DropZoneWindow {
+        if ($dropZoneWindow.IsVisible) {
+            $dropZoneWindow.Hide()
+        }
     }
 
     function Set-DropZoneExpanded {
         param([bool]$Expanded)
 
-        if ($uiState.DropZoneExpanded -eq $Expanded) {
-            return
-        }
-
         $uiState.DropZoneExpanded = $Expanded
-        Update-DropSurfaceLayout
-        if ($Expanded) {
-            Set-DropZoneVisualState -State "ready"
-        }
-        elseif (-not $uiState.QuickSendVisible) {
-            Set-DropZoneVisualState -State "idle"
-        }
+        Hide-DropZoneWindow
+        Set-DropZoneVisualState -State "idle"
     }
 
     function Update-QuickSendEmptyState {
@@ -1305,8 +1366,10 @@ function Start-TailscaleTrayUi {
             $quickSendWindow.Show()
         }
         $quickSendWindow.Topmost = $true
-        $quickSendWindow.Activate() | Out-Null
-        $quickSendList.Focus() | Out-Null
+        if (-not $ForDrag) {
+            $quickSendWindow.Activate() | Out-Null
+            $quickSendList.Focus() | Out-Null
+        }
         $uiState.QuickSendVisible = $true
     }
 
@@ -1520,15 +1583,21 @@ function Start-TailscaleTrayUi {
             Handle-QuickSendMouseWheel -Delta $wheelDelta
         }
 
-        $workArea = [System.Windows.SystemParameters]::WorkArea
-        $pointerX = [double][TailscaleStatusGlobalMouseMonitor]::LastX
-        $pointerY = [double][TailscaleStatusGlobalMouseMonitor]::LastY
-        $leftDown = [bool][TailscaleStatusGlobalMouseMonitor]::LeftButtonDown
+        $dragGestureActive = [bool][TailscaleStatusGlobalMouseMonitor]::DragGestureActive
+        $releasedNow = [bool][TailscaleStatusGlobalMouseMonitor]::ConsumeRelease()
+        $controlDown = Test-ControlKeyDown
 
-        $nearTopEdge = $pointerY -le ($workArea.Top + 2)
+        Set-DropZoneExpanded -Expanded $false
 
-        $shouldExpand = $uiState.QuickSendVisible -or $nearTopEdge
-        Set-DropZoneExpanded -Expanded $shouldExpand
+        if ($dragGestureActive -and $controlDown) {
+            Cancel-QuickSendHide
+            if (-not $uiState.QuickSendVisible) {
+                Show-QuickSendPanel -ForDrag $true
+            }
+        }
+        elseif ($releasedNow -and $uiState.QuickSendVisible -and $uiState.QuickSendShowingForDrag -and @($uiState.PendingQuickSendFiles).Count -eq 0) {
+            Schedule-QuickSendHide -DelayMs 700
+        }
     }
 
     function Reset-FileSendState {
@@ -2970,6 +3039,7 @@ function Start-TailscaleTrayUi {
         Set-ProgressBarsVisible -Visible $false
         Update-DropSurfaceLayout
         Set-DropZoneVisualState -State "idle"
+        Hide-DropZoneWindow
         if ("TailscaleStatusGlobalMouseMonitor" -as [type]) {
             try {
                 [TailscaleStatusGlobalMouseMonitor]::Start()
@@ -2977,9 +3047,6 @@ function Start-TailscaleTrayUi {
             }
             catch {
             }
-        }
-        if (-not $dropZoneWindow.IsVisible) {
-            $dropZoneWindow.Show()
         }
         Invoke-Refresh -ShowErrorDialog $false -FastSnapshot $true
     })
