@@ -201,6 +201,7 @@ public static class TailscaleStatusGlobalMouseMonitor
     private static bool _leftButtonDown;
     private static bool _dragGestureActive;
     private static bool _releasePending;
+    private static bool _leftButtonPressed;
     private static int _lastX;
     private static int _lastY;
     private static int _dragStartX;
@@ -225,6 +226,16 @@ public static class TailscaleStatusGlobalMouseMonitor
     public static bool DragGestureActive
     {
         get { lock (_sync) { return _dragGestureActive; } }
+    }
+
+    public static bool ConsumeLeftButtonPressed()
+    {
+        lock (_sync)
+        {
+            bool pressed = _leftButtonPressed;
+            _leftButtonPressed = false;
+            return pressed;
+        }
     }
 
     public static void Start()
@@ -264,6 +275,7 @@ public static class TailscaleStatusGlobalMouseMonitor
             _leftButtonDown = false;
             _dragGestureActive = false;
             _releasePending = false;
+            _leftButtonPressed = false;
         }
     }
 
@@ -303,6 +315,7 @@ public static class TailscaleStatusGlobalMouseMonitor
                     _leftButtonDown = true;
                     _dragGestureActive = false;
                     _releasePending = false;
+                    _leftButtonPressed = true;
                     _dragStartX = data.pt.x;
                     _dragStartY = data.pt.y;
                 }
@@ -1130,6 +1143,8 @@ function Start-TailscaleTrayUi {
         QuickSendWindowSource = $null
         QuickSendMouseWheelHook = $null
         DropZoneExpanded = $false
+        QuickSendAwaitingFileDropUntil = $null
+        LastControlDown = $false
     }
 
     $refreshTimeout = [TimeSpan]::FromSeconds(20)
@@ -1371,6 +1386,12 @@ function Start-TailscaleTrayUi {
             $quickSendList.Focus() | Out-Null
         }
         $uiState.QuickSendVisible = $true
+        if ($ForDrag -and @($uiState.PendingQuickSendFiles).Count -eq 0) {
+            $uiState.QuickSendAwaitingFileDropUntil = [DateTime]::UtcNow.AddMilliseconds(180)
+        }
+        else {
+            $uiState.QuickSendAwaitingFileDropUntil = $null
+        }
     }
 
     function Hide-QuickSendPanel {
@@ -1379,14 +1400,20 @@ function Start-TailscaleTrayUi {
         $uiState.QuickSendShowingForDrag = $false
         $uiState.LastQuickSendTarget = $null
         $quickSendList.UnselectAll()
+        $uiState.PendingQuickSendFiles = @()
         if ($quickSendWindow.IsVisible) {
             $quickSendWindow.Hide()
         }
         $uiState.QuickSendVisible = $false
+        $uiState.QuickSendAwaitingFileDropUntil = $null
     }
 
     function Schedule-QuickSendHide {
-        param([int]$DelayMs = 260)
+        param([int]$DelayMs = 500)
+
+        if ($uiState.QuickSendHideAt -and $uiState.QuickSendHideAt -gt [DateTime]::UtcNow) {
+            return
+        }
 
         $uiState.QuickSendHideAt = [DateTime]::UtcNow.AddMilliseconds($DelayMs)
         if (-not $quickSendHideTimer.IsEnabled) {
@@ -1578,6 +1605,7 @@ function Start-TailscaleTrayUi {
             return
         }
 
+        $now = [DateTime]::UtcNow
         $wheelDelta = [TailscaleStatusGlobalMouseMonitor]::ConsumeWheelDelta()
         if ($uiState.QuickSendVisible -and $wheelDelta -ne 0) {
             Handle-QuickSendMouseWheel -Delta $wheelDelta
@@ -1585,19 +1613,94 @@ function Start-TailscaleTrayUi {
 
         $dragGestureActive = [bool][TailscaleStatusGlobalMouseMonitor]::DragGestureActive
         $releasedNow = [bool][TailscaleStatusGlobalMouseMonitor]::ConsumeRelease()
+        $leftPressedNow = [bool][TailscaleStatusGlobalMouseMonitor]::ConsumeLeftButtonPressed()
         $controlDown = Test-ControlKeyDown
+        $controlJustPressed = ($controlDown -and -not $uiState.LastControlDown)
+        $pointerX = [double][TailscaleStatusGlobalMouseMonitor]::LastX
+        $pointerY = [double][TailscaleStatusGlobalMouseMonitor]::LastY
+        $pointerInsideQuickSend = Test-PointInQuickSendWindow -ScreenX $pointerX -ScreenY $pointerY
+        $pointerOverQuickSendTarget = Test-PointOverQuickSendTarget -ScreenX $pointerX -ScreenY $pointerY
 
         Set-DropZoneExpanded -Expanded $false
 
-        if ($dragGestureActive -and $controlDown) {
+        if ($dragGestureActive -and $controlJustPressed) {
             Cancel-QuickSendHide
             if (-not $uiState.QuickSendVisible) {
                 Show-QuickSendPanel -ForDrag $true
             }
         }
-        elseif ($releasedNow -and $uiState.QuickSendVisible -and $uiState.QuickSendShowingForDrag -and @($uiState.PendingQuickSendFiles).Count -eq 0) {
-            Schedule-QuickSendHide -DelayMs 700
+
+        if ($leftPressedNow -and $uiState.QuickSendVisible -and -not $pointerInsideQuickSend) {
+            Hide-QuickSendPanel
         }
+
+        if ($uiState.QuickSendVisible -and $uiState.QuickSendShowingForDrag) {
+            if ($pointerOverQuickSendTarget) {
+                Cancel-QuickSendHide
+            }
+            elseif (-not $pointerOverQuickSendTarget) {
+                Schedule-QuickSendHide -DelayMs 500
+            }
+        }
+
+        if (@($uiState.PendingQuickSendFiles).Count -gt 0) {
+            $uiState.QuickSendAwaitingFileDropUntil = $null
+        }
+
+        if ($releasedNow) {
+            $uiState.LastControlDown = $false
+        }
+        else {
+            $uiState.LastControlDown = $controlDown
+        }
+    }
+
+    function Test-PointInQuickSendWindow {
+        param(
+            [double]$ScreenX,
+            [double]$ScreenY
+        )
+
+        if (-not $quickSendWindow.IsVisible) {
+            return $false
+        }
+
+        $left = [double]$quickSendWindow.Left
+        $top = [double]$quickSendWindow.Top
+        $width = [Math]::Max(0.0, [double]$quickSendWindow.ActualWidth)
+        $height = [Math]::Max(0.0, [double]$quickSendWindow.ActualHeight)
+        if ($width -le 0.0 -or $height -le 0.0) {
+            $width = [double]$quickSendWindow.Width
+            $height = [double]$quickSendWindow.Height
+        }
+
+        return (
+            $ScreenX -ge $left -and
+            $ScreenX -le ($left + $width) -and
+            $ScreenY -ge $top -and
+            $ScreenY -le ($top + $height)
+        )
+    }
+
+    function Test-PointOverQuickSendTarget {
+        param(
+            [double]$ScreenX,
+            [double]$ScreenY
+        )
+
+        if (-not $quickSendList -or -not $quickSendWindow.IsVisible) {
+            return $false
+        }
+
+        try {
+            $listPosition = $quickSendList.PointFromScreen((New-Object System.Windows.Point($ScreenX, $ScreenY)))
+        }
+        catch {
+            return $false
+        }
+
+        $targetRow = Get-QuickSendDropRow -Position $listPosition
+        return [bool]($targetRow -and $targetRow.TaildropTarget -and $targetRow.TaildropOnline)
     }
 
     function Reset-FileSendState {
@@ -2727,6 +2830,7 @@ function Start-TailscaleTrayUi {
         }
 
         $uiState.PendingQuickSendFiles = @($eventArgs.Data.GetData([System.Windows.DataFormats]::FileDrop))
+        $uiState.QuickSendAwaitingFileDropUntil = $null
         if (-not $uiState.QuickSendVisible) {
             Show-QuickSendPanel -ForDrag $true
         }
@@ -2743,9 +2847,6 @@ function Start-TailscaleTrayUi {
     $dropZoneWindow.Add_Drop({
         param($sender, [System.Windows.DragEventArgs]$eventArgs)
         Set-DropZoneVisualState -State "idle"
-        if ($uiState.QuickSendShowingForDrag) {
-            Schedule-QuickSendHide -DelayMs 500
-        }
         $eventArgs.Handled = $true
     })
 
@@ -2759,6 +2860,7 @@ function Start-TailscaleTrayUi {
         }
 
         $uiState.PendingQuickSendFiles = @($eventArgs.Data.GetData([System.Windows.DataFormats]::FileDrop))
+        $uiState.QuickSendAwaitingFileDropUntil = $null
         Cancel-QuickSendHide
         if (-not $uiState.QuickSendVisible) {
             Show-QuickSendPanel -ForDrag $true
@@ -2770,9 +2872,7 @@ function Start-TailscaleTrayUi {
 
     $quickSendWindow.Add_DragLeave({
         param($sender, [System.Windows.DragEventArgs]$eventArgs)
-        if ($uiState.QuickSendShowingForDrag) {
-            Schedule-QuickSendHide -DelayMs 500
-        }
+        $eventArgs.Handled = $true
     })
 
     $quickSendList.Add_DragOver({
@@ -2785,6 +2885,7 @@ function Start-TailscaleTrayUi {
         }
 
         $uiState.PendingQuickSendFiles = @($eventArgs.Data.GetData([System.Windows.DataFormats]::FileDrop))
+        $uiState.QuickSendAwaitingFileDropUntil = $null
         Cancel-QuickSendHide
         if (-not $uiState.QuickSendVisible) {
             Show-QuickSendPanel -ForDrag $true
@@ -2807,7 +2908,6 @@ function Start-TailscaleTrayUi {
 
     $quickSendList.Add_DragLeave({
         param($sender, [System.Windows.DragEventArgs]$eventArgs)
-        Schedule-QuickSendHide -DelayMs 500
         $eventArgs.Handled = $true
     })
 
@@ -2816,7 +2916,7 @@ function Start-TailscaleTrayUi {
 
         try {
             if (-not $eventArgs.Data.GetDataPresent([System.Windows.DataFormats]::FileDrop)) {
-                Schedule-QuickSendHide -DelayMs 500
+                Hide-QuickSendPanel
                 return
             }
 
@@ -2824,11 +2924,11 @@ function Start-TailscaleTrayUi {
             $position = $eventArgs.GetPosition($quickSendList)
             $targetRow = Get-QuickSendDropRow -Position $position
             if (-not $targetRow -or -not $targetRow.TaildropTarget -or -not $targetRow.TaildropOnline) {
-                Schedule-QuickSendHide -DelayMs 500
+                Hide-QuickSendPanel
                 return
             }
             Send-QuickSendSelection -TargetRow $targetRow
-            Schedule-QuickSendHide -DelayMs 500
+            Hide-QuickSendPanel
         }
         finally {
             $quickSendList.UnselectAll()
@@ -2841,6 +2941,7 @@ function Start-TailscaleTrayUi {
         param($sender, $eventArgs)
         if ($quickSendList.SelectedItem) {
             Send-QuickSendSelection -TargetRow $quickSendList.SelectedItem
+            Hide-QuickSendPanel
         }
     })
 
