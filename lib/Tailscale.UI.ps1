@@ -385,6 +385,714 @@ public static class TailscaleStatusGlobalMouseMonitor
     }
 }
 
+function Ensure-ShortcutUtilityType {
+    try {
+        if (-not ("TailscaleStatusShortcutUtility" -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+
+public static class TailscaleStatusShortcutUtility
+{
+    private static readonly PROPERTYKEY AppUserModelIdKey = new PROPERTYKEY(
+        new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"),
+        5);
+
+    public static void CreateShortcut(string shortcutPath, string targetPath, string arguments, string iconPath, string appUserModelId, string description)
+    {
+        IShellLinkW link = (IShellLinkW)new CShellLink();
+        link.SetPath(targetPath);
+        link.SetArguments(arguments ?? string.Empty);
+        link.SetWorkingDirectory(System.IO.Path.GetDirectoryName(targetPath));
+        link.SetDescription(description ?? string.Empty);
+        if (!string.IsNullOrWhiteSpace(iconPath))
+        {
+            link.SetIconLocation(iconPath, 0);
+        }
+
+        IPropertyStore propertyStore = (IPropertyStore)link;
+        using (PropVariant appId = new PropVariant(appUserModelId))
+        {
+            propertyStore.SetValue(ref AppUserModelIdKey, appId);
+            propertyStore.Commit();
+        }
+
+        IPersistFile persistFile = (IPersistFile)link;
+        persistFile.Save(shortcutPath, true);
+    }
+
+    [ComImport]
+    [Guid("00021401-0000-0000-C000-000000000046")]
+    private class CShellLink
+    {
+    }
+
+    [ComImport]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    [Guid("000214F9-0000-0000-C000-000000000046")]
+    private interface IShellLinkW
+    {
+        void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder pszFile, int cchMaxPath, IntPtr pfd, int fFlags);
+        void GetIDList(out IntPtr ppidl);
+        void SetIDList(IntPtr pidl);
+        void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder pszName, int cchMaxName);
+        void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+        void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder pszDir, int cchMaxPath);
+        void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string pszDir);
+        void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder pszArgs, int cchMaxPath);
+        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string pszArgs);
+        void GetHotkey(out short pwHotkey);
+        void SetHotkey(short wHotkey);
+        void GetShowCmd(out int piShowCmd);
+        void SetShowCmd(int iShowCmd);
+        void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder pszIconPath, int cchIconPath, out int piIcon);
+        void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string pszIconPath, int iIcon);
+        void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string pszPathRel, int dwReserved);
+        void Resolve(IntPtr hwnd, int fFlags);
+        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string pszFile);
+    }
+
+    [ComImport]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    [Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99")]
+    private interface IPropertyStore
+    {
+        void GetCount(out uint cProps);
+        void GetAt(uint iProp, out PROPERTYKEY pkey);
+        void GetValue(ref PROPERTYKEY key, out PropVariant pv);
+        void SetValue(ref PROPERTYKEY key, PropVariant pv);
+        void Commit();
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    private struct PROPERTYKEY
+    {
+        public Guid fmtid;
+        public uint pid;
+
+        public PROPERTYKEY(Guid formatId, uint propertyId)
+        {
+            fmtid = formatId;
+            pid = propertyId;
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private sealed class PropVariant : IDisposable
+    {
+        private ushort valueType;
+        private ushort reserved1;
+        private ushort reserved2;
+        private ushort reserved3;
+        private IntPtr value;
+        private int value2;
+
+        public PropVariant(string text)
+        {
+            valueType = 31;
+            value = Marshal.StringToCoTaskMemUni(text);
+        }
+
+        ~PropVariant()
+        {
+            Dispose(false);
+        }
+
+        public void Dispose()
+        {
+            Dispose(true);
+            GC.SuppressFinalize(this);
+        }
+
+        private void Dispose(bool disposing)
+        {
+            PropVariantClear(this);
+        }
+
+        [DllImport("ole32.dll")]
+        private static extern int PropVariantClear([In, Out] PropVariant pvar);
+    }
+}
+'@
+        }
+    }
+    catch {
+    }
+}
+
+function Ensure-StreamPumpType {
+    try {
+        if (-not ("TailscaleStatusStreamPump" -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+
+public sealed class TailscaleStatusStreamPump : IDisposable
+{
+    private readonly StringBuilder _buffer = new StringBuilder();
+    private readonly object _sync = new object();
+    private readonly CancellationTokenSource _cts = new CancellationTokenSource();
+    private readonly Task _task;
+
+    public TailscaleStatusStreamPump(StreamReader reader)
+    {
+        _task = Task.Run(() => Pump(reader, _cts.Token));
+    }
+
+    public string GetSnapshot()
+    {
+        lock (_sync)
+        {
+            return _buffer.ToString();
+        }
+    }
+
+    private void Pump(StreamReader reader, CancellationToken token)
+    {
+        char[] chunk = new char[256];
+        try
+        {
+            while (!token.IsCancellationRequested)
+            {
+                int count = reader.Read(chunk, 0, chunk.Length);
+                if (count <= 0)
+                {
+                    break;
+                }
+
+                lock (_sync)
+                {
+                    _buffer.Append(chunk, 0, count);
+                }
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    public void Dispose()
+    {
+        _cts.Cancel();
+        try
+        {
+            _task.Wait(100);
+        }
+        catch
+        {
+        }
+        _cts.Dispose();
+    }
+}
+'@
+        }
+    }
+    catch {
+    }
+}
+
+function Ensure-ConptyProcessType {
+    try {
+        if (-not ("TailscaleStatusConptyProcess" -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+
+public sealed class TailscaleStatusTransferProgressSnapshot
+{
+    public string FileName { get; set; }
+    public string Size { get; set; }
+    public string Speed { get; set; }
+    public double Percent { get; set; }
+    public string Eta { get; set; }
+    public double ProgressValue { get; set; }
+}
+
+public sealed class TailscaleStatusConptyProcess : IDisposable
+{
+    private const int MaxBufferLength = 8192;
+    private const int ParseWindowLength = 2048;
+    private const int PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = 0x00020016;
+    private const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
+    private const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
+    private const uint STARTF_USESTDHANDLES = 0x00000100;
+    private const uint INFINITE = 0xFFFFFFFF;
+    private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+    private readonly StringBuilder _buffer = new StringBuilder();
+    private readonly object _sync = new object();
+    private readonly CancellationTokenSource _cts = new CancellationTokenSource();
+    private readonly Task _readerTask;
+    private readonly IntPtr _pseudoConsole;
+    private readonly IntPtr _processHandle;
+    private readonly IntPtr _threadHandle;
+    private readonly SafeFileHandle _inputWriteHandle;
+    private readonly SafeFileHandle _outputReadHandle;
+    private bool _disposed;
+    private TailscaleStatusTransferProgressSnapshot _latestProgress;
+    private int _progressVersion;
+    private static readonly Regex ProgressRegex = new Regex(
+        @"^(?<name>.+?)\s{2,}(?<size>\d+(?:\.\d+)?\s*\S+)\s+(?<speed>\d+(?:\.\d+)?\s*\S+/s)\s+(?<percent>\d+(?:\.\d+)?)%\s+ETA\s+(?<eta>\S+)\s*$",
+        RegexOptions.Compiled | RegexOptions.Multiline);
+    private static readonly Regex CsiRegex = new Regex(@"\x1B\[[0-9;?]*[ -/]*[@-~]", RegexOptions.Compiled);
+    private static readonly Regex OscRegex = new Regex(@"\x1B\][^\a]*(?:\a|\x1B\\)", RegexOptions.Compiled);
+
+    private TailscaleStatusConptyProcess(
+        IntPtr pseudoConsole,
+        IntPtr processHandle,
+        IntPtr threadHandle,
+        SafeFileHandle inputWriteHandle,
+        SafeFileHandle outputReadHandle)
+    {
+        _pseudoConsole = pseudoConsole;
+        _processHandle = processHandle;
+        _threadHandle = threadHandle;
+        _inputWriteHandle = inputWriteHandle;
+        _outputReadHandle = outputReadHandle;
+        _readerTask = Task.Run(() => PumpOutput(_cts.Token));
+    }
+
+    public static TailscaleStatusConptyProcess Start(string commandLine, string workingDirectory)
+    {
+        IntPtr inputRead = IntPtr.Zero;
+        IntPtr inputWrite = IntPtr.Zero;
+        IntPtr outputRead = IntPtr.Zero;
+        IntPtr outputWrite = IntPtr.Zero;
+        IntPtr pseudoConsole = IntPtr.Zero;
+        IntPtr attributeList = IntPtr.Zero;
+        IntPtr processHandle = IntPtr.Zero;
+        IntPtr threadHandle = IntPtr.Zero;
+
+        try
+        {
+            if (!CreatePipe(out inputRead, out inputWrite, IntPtr.Zero, 0))
+            {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+
+            if (!CreatePipe(out outputRead, out outputWrite, IntPtr.Zero, 0))
+            {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+
+            COORD size = new COORD { X = 160, Y = 30 };
+            int hr = CreatePseudoConsole(size, inputRead, outputWrite, 0, out pseudoConsole);
+            if (hr != 0)
+            {
+                throw new Win32Exception(hr);
+            }
+
+            IntPtr sizeBytes = IntPtr.Zero;
+            InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref sizeBytes);
+            attributeList = Marshal.AllocHGlobal(sizeBytes);
+            if (!InitializeProcThreadAttributeList(attributeList, 1, 0, ref sizeBytes))
+            {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+
+            IntPtr pseudoConsoleValue = pseudoConsole;
+            if (!UpdateProcThreadAttribute(
+                attributeList,
+                0,
+                (IntPtr)PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                pseudoConsoleValue,
+                (IntPtr)IntPtr.Size,
+                IntPtr.Zero,
+                IntPtr.Zero))
+            {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+
+            STARTUPINFOEX startupInfo = new STARTUPINFOEX();
+            startupInfo.StartupInfo.cb = Marshal.SizeOf<STARTUPINFOEX>();
+            startupInfo.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            startupInfo.lpAttributeList = attributeList;
+
+            PROCESS_INFORMATION processInformation = new PROCESS_INFORMATION();
+            StringBuilder mutableCommandLine = new StringBuilder(commandLine);
+            bool created = CreateProcessW(
+                null,
+                mutableCommandLine,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                false,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                IntPtr.Zero,
+                workingDirectory,
+                ref startupInfo,
+                out processInformation);
+
+            if (!created)
+            {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+
+            processHandle = processInformation.hProcess;
+            threadHandle = processInformation.hThread;
+
+            if (inputRead != IntPtr.Zero) { CloseHandle(inputRead); inputRead = IntPtr.Zero; }
+            if (outputWrite != IntPtr.Zero) { CloseHandle(outputWrite); outputWrite = IntPtr.Zero; }
+
+            SafeFileHandle safeInputHandle = new SafeFileHandle(inputWrite, ownsHandle: true);
+            inputWrite = IntPtr.Zero;
+            SafeFileHandle safeOutputHandle = new SafeFileHandle(outputRead, ownsHandle: true);
+            outputRead = IntPtr.Zero;
+
+            return new TailscaleStatusConptyProcess(
+                pseudoConsole,
+                processHandle,
+                threadHandle,
+                safeInputHandle,
+                safeOutputHandle);
+        }
+        catch
+        {
+            if (threadHandle != IntPtr.Zero) { CloseHandle(threadHandle); }
+            if (processHandle != IntPtr.Zero) { CloseHandle(processHandle); }
+            if (attributeList != IntPtr.Zero)
+            {
+                DeleteProcThreadAttributeList(attributeList);
+                Marshal.FreeHGlobal(attributeList);
+            }
+            if (pseudoConsole != IntPtr.Zero) { ClosePseudoConsole(pseudoConsole); }
+            if (inputRead != IntPtr.Zero) { CloseHandle(inputRead); }
+            if (inputWrite != IntPtr.Zero) { CloseHandle(inputWrite); }
+            if (outputRead != IntPtr.Zero) { CloseHandle(outputRead); }
+            if (outputWrite != IntPtr.Zero) { CloseHandle(outputWrite); }
+            throw;
+        }
+        finally
+        {
+            if (attributeList != IntPtr.Zero)
+            {
+                DeleteProcThreadAttributeList(attributeList);
+                Marshal.FreeHGlobal(attributeList);
+            }
+        }
+    }
+
+    public string GetSnapshot()
+    {
+        lock (_sync)
+        {
+            return _buffer.ToString();
+        }
+    }
+
+    public TailscaleStatusTransferProgressSnapshot GetLatestProgress()
+    {
+        lock (_sync)
+        {
+            if (_latestProgress == null)
+            {
+                return null;
+            }
+
+            return new TailscaleStatusTransferProgressSnapshot
+            {
+                FileName = _latestProgress.FileName,
+                Size = _latestProgress.Size,
+                Speed = _latestProgress.Speed,
+                Percent = _latestProgress.Percent,
+                Eta = _latestProgress.Eta,
+                ProgressValue = _latestProgress.ProgressValue
+            };
+        }
+    }
+
+    public int ProgressVersion
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _progressVersion;
+            }
+        }
+    }
+
+    public bool HasExited
+    {
+        get
+        {
+            if (_processHandle == IntPtr.Zero)
+            {
+                return true;
+            }
+
+            return WaitForSingleObject(_processHandle, 0) == 0;
+        }
+    }
+
+    public int ExitCode
+    {
+        get
+        {
+            if (_processHandle == IntPtr.Zero)
+            {
+                return -1;
+            }
+
+            uint code;
+            if (!GetExitCodeProcess(_processHandle, out code))
+            {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            return unchecked((int)code);
+        }
+    }
+
+    public void Kill()
+    {
+        if (_processHandle != IntPtr.Zero && !HasExited)
+        {
+            TerminateProcess(_processHandle, 1);
+        }
+    }
+
+    private void PumpOutput(CancellationToken token)
+    {
+        try
+        {
+            using (FileStream stream = new FileStream(_outputReadHandle, FileAccess.Read, 4096, false))
+            {
+                byte[] buffer = new byte[4096];
+                while (!token.IsCancellationRequested)
+                {
+                    int count = stream.Read(buffer, 0, buffer.Length);
+                    if (count <= 0)
+                    {
+                        break;
+                    }
+
+                    string chunk = Encoding.UTF8.GetString(buffer, 0, count);
+                    lock (_sync)
+                    {
+                        _buffer.Append(chunk);
+                        if (_buffer.Length > MaxBufferLength)
+                        {
+                            _buffer.Remove(0, _buffer.Length - MaxBufferLength);
+                        }
+
+                        UpdateLatestProgressFromBuffer_NoLock();
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+        finally
+        {
+            lock (_sync)
+            {
+                UpdateLatestProgressFromBuffer_NoLock();
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        _cts.Cancel();
+        try
+        {
+            _readerTask.Wait(150);
+        }
+        catch
+        {
+        }
+
+        _cts.Dispose();
+        if (_threadHandle != IntPtr.Zero) { CloseHandle(_threadHandle); }
+        if (_processHandle != IntPtr.Zero) { CloseHandle(_processHandle); }
+        if (_pseudoConsole != IntPtr.Zero) { ClosePseudoConsole(_pseudoConsole); }
+        if (_inputWriteHandle != null && !_inputWriteHandle.IsInvalid) { _inputWriteHandle.Dispose(); }
+        if (_outputReadHandle != null && !_outputReadHandle.IsInvalid) { _outputReadHandle.Dispose(); }
+    }
+
+    private void UpdateLatestProgressFromBuffer_NoLock()
+    {
+        int startIndex = Math.Max(0, _buffer.Length - ParseWindowLength);
+        string normalized = NormalizeTerminalText(_buffer.ToString(startIndex, _buffer.Length - startIndex));
+        if (string.IsNullOrWhiteSpace(normalized))
+        {
+            return;
+        }
+
+        MatchCollection matches = ProgressRegex.Matches(normalized);
+        if (matches.Count <= 0)
+        {
+            return;
+        }
+
+        Match match = matches[matches.Count - 1];
+        double percent;
+        if (!double.TryParse(match.Groups["percent"].Value, out percent))
+        {
+            return;
+        }
+
+        double progressValue = Math.Min(1.0, Math.Max(0.0, percent / 100.0));
+        if (_latestProgress != null && progressValue < _latestProgress.ProgressValue)
+        {
+            progressValue = _latestProgress.ProgressValue;
+            percent = Math.Max(percent, _latestProgress.Percent);
+        }
+
+        bool changed = _latestProgress == null
+            || Math.Abs(_latestProgress.ProgressValue - progressValue) > 0.0005
+            || !string.Equals(_latestProgress.Speed, match.Groups["speed"].Value.Trim(), StringComparison.Ordinal)
+            || !string.Equals(_latestProgress.Eta, match.Groups["eta"].Value.Trim(), StringComparison.Ordinal)
+            || !string.Equals(_latestProgress.Size, match.Groups["size"].Value.Trim(), StringComparison.Ordinal);
+
+        _latestProgress = new TailscaleStatusTransferProgressSnapshot
+        {
+            FileName = match.Groups["name"].Value.Trim(),
+            Size = match.Groups["size"].Value.Trim(),
+            Speed = match.Groups["speed"].Value.Trim(),
+            Percent = percent,
+            Eta = match.Groups["eta"].Value.Trim(),
+            ProgressValue = progressValue
+        };
+        if (changed)
+        {
+            _progressVersion++;
+        }
+    }
+
+    private static string NormalizeTerminalText(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return string.Empty;
+        }
+
+        string normalized = CsiRegex.Replace(text, string.Empty);
+        normalized = OscRegex.Replace(normalized, string.Empty);
+        normalized = normalized.Replace("\b", string.Empty);
+        return normalized;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct COORD
+    {
+        public short X;
+        public short Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct STARTUPINFO
+    {
+        public int cb;
+        public string lpReserved;
+        public string lpDesktop;
+        public string lpTitle;
+        public int dwX;
+        public int dwY;
+        public int dwXSize;
+        public int dwYSize;
+        public int dwXCountChars;
+        public int dwYCountChars;
+        public int dwFillAttribute;
+        public uint dwFlags;
+        public short wShowWindow;
+        public short cbReserved2;
+        public IntPtr lpReserved2;
+        public IntPtr hStdInput;
+        public IntPtr hStdOutput;
+        public IntPtr hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct STARTUPINFOEX
+    {
+        public STARTUPINFO StartupInfo;
+        public IntPtr lpAttributeList;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PROCESS_INFORMATION
+    {
+        public IntPtr hProcess;
+        public IntPtr hThread;
+        public int dwProcessId;
+        public int dwThreadId;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CreatePipe(out IntPtr hReadPipe, out IntPtr hWritePipe, IntPtr lpPipeAttributes, int nSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool InitializeProcThreadAttributeList(IntPtr lpAttributeList, int dwAttributeCount, int dwFlags, ref IntPtr lpSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool UpdateProcThreadAttribute(
+        IntPtr lpAttributeList,
+        uint dwFlags,
+        IntPtr Attribute,
+        IntPtr lpValue,
+        IntPtr cbSize,
+        IntPtr lpPreviousValue,
+        IntPtr lpReturnSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern void DeleteProcThreadAttributeList(IntPtr lpAttributeList);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool CreateProcessW(
+        string lpApplicationName,
+        StringBuilder lpCommandLine,
+        IntPtr lpProcessAttributes,
+        IntPtr lpThreadAttributes,
+        bool bInheritHandles,
+        uint dwCreationFlags,
+        IntPtr lpEnvironment,
+        string lpCurrentDirectory,
+        [In] ref STARTUPINFOEX lpStartupInfo,
+        out PROCESS_INFORMATION lpProcessInformation);
+
+    [DllImport("kernel32.dll", SetLastError = false)]
+    private static extern int CreatePseudoConsole(COORD size, IntPtr hInput, IntPtr hOutput, uint dwFlags, out IntPtr phPC);
+
+    [DllImport("kernel32.dll", SetLastError = false)]
+    private static extern void ClosePseudoConsole(IntPtr hPC);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+}
+'@ -ReferencedAssemblies @("System.dll", "System.Core.dll", "Microsoft.Win32.Primitives.dll")
+        }
+    }
+    catch {
+    }
+}
+
 function Ensure-InputNativeMethods {
     try {
         if (-not ("TailscaleStatusInputNativeMethods" -as [type])) {
@@ -1024,6 +1732,80 @@ function Start-TailscaleTrayUi {
 </Window>
 "@
 
+    [xml]$fileSendOverlayXaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Taildrop Transfer"
+        Width="430"
+        Height="164"
+        WindowStyle="None"
+        ResizeMode="NoResize"
+        AllowsTransparency="True"
+        WindowStartupLocation="CenterScreen"
+        Background="Transparent"
+        ShowInTaskbar="False"
+        ShowActivated="True"
+        Topmost="True"
+        SnapsToDevicePixels="True"
+        UseLayoutRounding="True">
+        <Border CornerRadius="22"
+            Background="#F7F9FD"
+            BorderBrush="#D6DFEC"
+            BorderThickness="1"
+            Padding="16">
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+
+            <TextBlock x:Name="FileSendOverlayTitleText"
+                       Text="Sending files"
+                       FontSize="18"
+                       FontWeight="SemiBold"
+                       Foreground="#19355E"/>
+            <TextBlock x:Name="FileSendOverlayTargetText"
+                       Grid.Row="1"
+                       Margin="0,4,0,0"
+                       Text="Preparing transfer..."
+                       FontSize="12"
+                       Foreground="#5E6D84"/>
+            <Grid x:Name="FileSendOverlayProgressHost"
+                  Grid.Row="2"
+                  Margin="0,14,0,0"
+                  Height="18"
+                  ClipToBounds="True">
+                <Border Background="#D8E3F2" CornerRadius="9"/>
+                <Border x:Name="FileSendOverlayProgressFill"
+                        Background="#3D7CFF"
+                        CornerRadius="9"
+                        HorizontalAlignment="Stretch"
+                        VerticalAlignment="Stretch"/>
+            </Grid>
+            <Grid Grid.Row="3" Margin="0,12,0,0">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+                <TextBlock x:Name="FileSendOverlayPercentText"
+                           Text="0%"
+                           FontSize="20"
+                           FontWeight="Bold"
+                           Foreground="#16345C"/>
+                <TextBlock x:Name="FileSendOverlayStatsText"
+                           Grid.Row="1"
+                           Margin="0,5,0,0"
+                           Text="Remaining: --    Speed: --"
+                           FontSize="12"
+                           Foreground="#5E6D84"/>
+            </Grid>
+        </Grid>
+    </Border>
+</Window>
+"@
+
     function Get-XamlControl {
         param([string]$Name)
         return $window.FindName($Name)
@@ -1043,6 +1825,13 @@ function Start-TailscaleTrayUi {
         return $dropZoneWindow.FindName($Name)
     }
 
+    $fileSendOverlayReader = New-Object System.Xml.XmlNodeReader($fileSendOverlayXaml)
+    $fileSendOverlayWindow = [System.Windows.Markup.XamlReader]::Load($fileSendOverlayReader)
+    function Get-FileSendOverlayControl {
+        param([string]$Name)
+        return $fileSendOverlayWindow.FindName($Name)
+    }
+
     $summaryTitleText = Get-XamlControl -Name "SummaryTitleText"
     $summaryDetailText = Get-XamlControl -Name "SummaryDetailText"
     $peerProgressHost = Get-XamlControl -Name "PeerProgressHost"
@@ -1059,6 +1848,12 @@ function Start-TailscaleTrayUi {
     $quickSendStatusText = Get-QuickSendControl -Name "QuickSendStatusText"
     $quickSendEmptyText = Get-QuickSendControl -Name "QuickSendEmptyText"
     $dropZoneVisual = Get-DropZoneControl -Name "DropZoneVisual"
+    $fileSendOverlayTitleText = Get-FileSendOverlayControl -Name "FileSendOverlayTitleText"
+    $fileSendOverlayTargetText = Get-FileSendOverlayControl -Name "FileSendOverlayTargetText"
+    $fileSendOverlayProgressHost = Get-FileSendOverlayControl -Name "FileSendOverlayProgressHost"
+    $fileSendOverlayProgressFill = Get-FileSendOverlayControl -Name "FileSendOverlayProgressFill"
+    $fileSendOverlayPercentText = Get-FileSendOverlayControl -Name "FileSendOverlayPercentText"
+    $fileSendOverlayStatsText = Get-FileSendOverlayControl -Name "FileSendOverlayStatsText"
     $peerGrid.AllowDrop = $true
     $quickSendList.AllowDrop = $true
     $quickSendWindow.AllowDrop = $true
@@ -1145,6 +1940,10 @@ function Start-TailscaleTrayUi {
         DropZoneExpanded = $false
         QuickSendAwaitingFileDropUntil = $null
         LastControlDown = $false
+        FileSendOverlayHideAt = $null
+        FileSendOverlayProgress = 0.0
+        FileSendOverlayFillColor = "#3D7CFF"
+        FileSendOverlayManuallyPositioned = $false
     }
 
     $refreshTimeout = [TimeSpan]::FromSeconds(20)
@@ -1154,28 +1953,340 @@ function Start-TailscaleTrayUi {
     $relayAnimationTimer = New-Object System.Windows.Threading.DispatcherTimer
     $relayAnimationTimer.Interval = [TimeSpan]::FromMilliseconds(16)
     $fileSendPollTimer = New-Object System.Windows.Threading.DispatcherTimer
-    $fileSendPollTimer.Interval = [TimeSpan]::FromMilliseconds(300)
+    $fileSendPollTimer.Interval = [TimeSpan]::FromMilliseconds(220)
+    $fileSendOverlayHideTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $fileSendOverlayHideTimer.Interval = [TimeSpan]::FromMilliseconds(120)
     $quickSendHideTimer = New-Object System.Windows.Threading.DispatcherTimer
     $quickSendHideTimer.Interval = [TimeSpan]::FromMilliseconds(120)
     $globalInputTimer = New-Object System.Windows.Threading.DispatcherTimer
     $globalInputTimer.Interval = [TimeSpan]::FromMilliseconds(33)
 
     $fileSendState = [pscustomobject]@{
+        Session = $null
         Process = $null
-        StdoutTask = $null
-        StderrTask = $null
+        StdoutPump = $null
+        StderrPump = $null
+        StdoutBuffer = ""
+        StderrBuffer = ""
         Target = ""
         FileCount = 0
+        UseToast = $false
+        ToastTag = "taildrop-send"
+        ToastGroup = "transfers"
+        ToastSequence = [uint32]0
+        LastProgressValue = ""
+        LastProgressString = ""
+        LastProgressStatus = ""
+        LastParsedProgress = $null
+        LastRenderedProgressVersion = -1
+    }
+
+    $toastState = [pscustomobject]@{
+        Enabled = $false
+        Initialized = $false
+        AppId = "syncccc.tailscalestatus.tray"
+        ShortcutPath = ""
     }
 
     $peerFillClip = New-Object System.Windows.Media.RectangleGeometry
     $relayFillClip = New-Object System.Windows.Media.RectangleGeometry
+    $fileSendOverlayFillClip = New-Object System.Windows.Media.RectangleGeometry
     $peerProgressFill.Clip = $peerFillClip
     $relayProgressFill.Clip = $relayFillClip
+    $fileSendOverlayProgressFill.Clip = $fileSendOverlayFillClip
 
     function Set-PeerMetaText {
         param([string]$Text)
         $peerMetaText.Text = $Text
+    }
+
+    function Escape-ToastXml {
+        param([string]$Text)
+
+        if ($null -eq $Text) {
+            return ""
+        }
+
+        return [System.Security.SecurityElement]::Escape($Text)
+    }
+
+    function Ensure-ToastSupport {
+        if ($toastState.Initialized) {
+            return [bool]$toastState.Enabled
+        }
+
+        $toastState.Initialized = $true
+        $toastState.Enabled = $false
+
+        try {
+            Ensure-ShortcutUtilityType
+            if (-not ("TailscaleStatusShortcutUtility" -as [type])) {
+                return $false
+            }
+
+            $baseDir = Split-Path -Path $HeadlessScriptPath -Parent
+            $shortcutDir = Join-Path -Path $env:APPDATA -ChildPath "Microsoft\Windows\Start Menu\Programs"
+            if (-not (Test-Path -LiteralPath $shortcutDir)) {
+                New-Item -ItemType Directory -Path $shortcutDir -Force | Out-Null
+            }
+
+            $toastState.ShortcutPath = Join-Path -Path $shortcutDir -ChildPath "Tailscale Status Tray.lnk"
+            $targetPath = (Get-Process -Id $PID -ErrorAction Stop).Path
+            $arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$HeadlessScriptPath`""
+
+            $iconPath = Get-AppIconPath
+            [TailscaleStatusShortcutUtility]::CreateShortcut(
+                $toastState.ShortcutPath,
+                $targetPath,
+                $arguments,
+                $iconPath,
+                $toastState.AppId,
+                "Tailscale Status Tray")
+
+            $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+            $null = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime]
+            $toastState.Enabled = $true
+        }
+        catch {
+            $toastState.Enabled = $false
+        }
+
+        return [bool]$toastState.Enabled
+    }
+
+    function Show-BalloonStatus {
+        param(
+            [string]$Title,
+            [string]$Text,
+            [int]$TimeoutMs = 2500
+        )
+
+        $notifyIcon.BalloonTipTitle = $Title
+        $notifyIcon.BalloonTipText = $Text
+        $notifyIcon.ShowBalloonTip($TimeoutMs)
+    }
+
+    function Show-ToastProgressNotification {
+        param(
+            [string]$Title,
+            [string]$Message,
+            [string]$ProgressValue,
+            [string]$ProgressString,
+            [string]$ProgressStatus
+        )
+
+        if (-not (Ensure-ToastSupport)) {
+            return $false
+        }
+
+        try {
+            $safeTitle = Escape-ToastXml -Text $Title
+            $safeMessage = Escape-ToastXml -Text $Message
+            $xmlContent = @"
+<toast>
+  <visual>
+    <binding template="ToastGeneric">
+      <text>$safeTitle</text>
+      <text>$safeMessage</text>
+      <progress title="Taildrop"
+                value="{progressValue}"
+                valueStringOverride="{progressValueString}"
+                status="{progressStatus}" />
+    </binding>
+  </visual>
+</toast>
+"@
+
+            $xml = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime]::new()
+            $xml.LoadXml($xmlContent)
+            $toast = [Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType = WindowsRuntime]::new($xml)
+            $toast.Tag = $fileSendState.ToastTag
+            $toast.Group = $fileSendState.ToastGroup
+
+            $data = [Windows.UI.Notifications.NotificationData, Windows.UI.Notifications, ContentType = WindowsRuntime]::new()
+            $data.Values["progressValue"] = $ProgressValue
+            $data.Values["progressValueString"] = $ProgressString
+            $data.Values["progressStatus"] = $ProgressStatus
+            $data.SequenceNumber = [uint32]1
+            $toast.Data = $data
+            $fileSendState.ToastSequence = [uint32]1
+            $fileSendState.LastProgressValue = $ProgressValue
+            $fileSendState.LastProgressString = $ProgressString
+            $fileSendState.LastProgressStatus = $ProgressStatus
+
+            $notifier = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]::CreateToastNotifier($toastState.AppId)
+            $notifier.Show($toast)
+            return $true
+        }
+        catch {
+            return $false
+        }
+    }
+
+    function Update-ToastProgressNotification {
+        param(
+            [string]$ProgressValue,
+            [string]$ProgressString,
+            [string]$ProgressStatus
+        )
+
+        if (-not $fileSendState.UseToast) {
+            return $false
+        }
+
+        if (
+            $fileSendState.LastProgressValue -eq $ProgressValue -and
+            $fileSendState.LastProgressString -eq $ProgressString -and
+            $fileSendState.LastProgressStatus -eq $ProgressStatus
+        ) {
+            return $true
+        }
+
+        try {
+            $data = [Windows.UI.Notifications.NotificationData, Windows.UI.Notifications, ContentType = WindowsRuntime]::new()
+            $fileSendState.ToastSequence = [uint32]($fileSendState.ToastSequence + 1)
+            $data.SequenceNumber = $fileSendState.ToastSequence
+            $data.Values["progressValue"] = $ProgressValue
+            $data.Values["progressValueString"] = $ProgressString
+            $data.Values["progressStatus"] = $ProgressStatus
+
+            $notifier = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]::CreateToastNotifier($toastState.AppId)
+            $result = $notifier.Update($data, $fileSendState.ToastTag, $fileSendState.ToastGroup)
+            $fileSendState.LastProgressValue = $ProgressValue
+            $fileSendState.LastProgressString = $ProgressString
+            $fileSendState.LastProgressStatus = $ProgressStatus
+            return ($result.ToString() -eq "Succeeded")
+        }
+        catch {
+            return $false
+        }
+    }
+
+    function Show-ToastCompletionNotification {
+        param(
+            [string]$Title,
+            [string]$Message,
+            [string]$Detail = ""
+        )
+
+        if (-not (Ensure-ToastSupport)) {
+            return $false
+        }
+
+        try {
+            $safeTitle = Escape-ToastXml -Text $Title
+            $safeMessage = Escape-ToastXml -Text $Message
+            $safeDetail = Escape-ToastXml -Text $Detail
+            $detailBlock = if ([string]::IsNullOrWhiteSpace($safeDetail)) { "" } else { "<text>$safeDetail</text>" }
+            $xmlContent = @"
+<toast>
+  <visual>
+    <binding template="ToastGeneric">
+      <text>$safeTitle</text>
+      <text>$safeMessage</text>
+      $detailBlock
+    </binding>
+  </visual>
+</toast>
+"@
+
+            $xml = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime]::new()
+            $xml.LoadXml($xmlContent)
+            $toast = [Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType = WindowsRuntime]::new($xml)
+            $toast.Tag = $fileSendState.ToastTag
+            $toast.Group = $fileSendState.ToastGroup
+            $notifier = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]::CreateToastNotifier($toastState.AppId)
+            $notifier.Show($toast)
+            return $true
+        }
+        catch {
+            return $false
+        }
+    }
+
+    function Read-AvailableStreamText {
+        param($Reader)
+
+        if (-not $Reader) {
+            return ""
+        }
+
+        try {
+            $builder = New-Object System.Text.StringBuilder
+            while ($Reader.Peek() -ge 0) {
+                [void]$builder.Append([char]$Reader.Read())
+            }
+            return $builder.ToString()
+        }
+        catch {
+            return ""
+        }
+    }
+
+    function Get-LatestFileSendProgress {
+        param([string]$Text)
+
+        if ([string]::IsNullOrWhiteSpace($Text)) {
+            return $null
+        }
+
+        $normalized = $Text
+        $normalized = [regex]::Replace($normalized, '\x1B\[[0-9;?]*[ -/]*[@-~]', '')
+        $normalized = [regex]::Replace($normalized, '\x1B\][^\a]*(?:\a|\x1B\\)', '')
+        $normalized = $normalized -replace "`b", ""
+        $normalized = $normalized -replace "`r", "`n"
+
+        $matches = [regex]::Matches(
+            $normalized,
+            '(?m)^(?<name>.+?)\s{2,}(?<size>\d+(?:\.\d+)?\s*\S+)\s+(?<speed>\d+(?:\.\d+)?\s*\S+/s)\s+(?<percent>\d+(?:\.\d+)?)%\s+ETA\s+(?<eta>\S+)\s*$'
+        )
+
+        if ($matches.Count -gt 0) {
+            $match = $matches[$matches.Count - 1]
+            $percent = [double]$match.Groups["percent"].Value
+            return [pscustomobject]@{
+                FileName = $match.Groups["name"].Value.Trim()
+                Size = $match.Groups["size"].Value.Trim()
+                Speed = $match.Groups["speed"].Value.Trim()
+                Percent = $percent
+                Eta = $match.Groups["eta"].Value.Trim()
+                ProgressValue = [Math]::Min(1.0, [Math]::Max(0.0, $percent / 100.0))
+            }
+        }
+
+        return $null
+    }
+
+    function Normalize-TerminalText {
+        param([string]$Text)
+
+        if ([string]::IsNullOrWhiteSpace($Text)) {
+            return ""
+        }
+
+        $normalized = $Text
+        $normalized = [regex]::Replace($normalized, '\x1B\[[0-9;?]*[ -/]*[@-~]', '')
+        $normalized = [regex]::Replace($normalized, '\x1B\][^\a]*(?:\a|\x1B\\)', '')
+        $normalized = $normalized -replace "`b", ""
+        $normalized = $normalized -replace '[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]', ''
+        $normalized = $normalized -replace "`r", "`n"
+        $normalized = [regex]::Replace($normalized, '\n{3,}', "`n`n")
+        return $normalized.Trim()
+    }
+
+    function Update-FileSendProgressNotification {
+        $progressInfo = Get-LatestFileSendProgress -Text ($fileSendState.StdoutBuffer + "`n" + $fileSendState.StderrBuffer)
+        if (-not $progressInfo) {
+            return
+        }
+
+        $progressValue = ('{0:F4}' -f $progressInfo.ProgressValue)
+        $progressString = ('{0:N0}% of {1}' -f $progressInfo.Percent, $progressInfo.Size)
+        $progressStatus = ('{0} - ETA {1}' -f $progressInfo.Speed, $progressInfo.Eta)
+
+        if (-not (Update-ToastProgressNotification -ProgressValue $progressValue -ProgressString $progressString -ProgressStatus $progressStatus)) {
+            $fileSendState.UseToast = $false
+        }
     }
 
     function Set-RelayMetaText {
@@ -1272,6 +2383,174 @@ function Start-TailscaleTrayUi {
         $panelHeight = [double]$quickSendWindow.Height
         $quickSendWindow.Left = $workArea.Left + (($workArea.Right - $workArea.Left) - $panelWidth) / 2
         $quickSendWindow.Top = $workArea.Top + (($workArea.Bottom - $workArea.Top) - $panelHeight) / 2
+
+        $overlayWidth = [double]$fileSendOverlayWindow.Width
+        $overlayHeight = [double]$fileSendOverlayWindow.Height
+        if (-not $uiState.FileSendOverlayManuallyPositioned) {
+            $fileSendOverlayWindow.Left = $workArea.Right - $overlayWidth - 28
+            $fileSendOverlayWindow.Top = $workArea.Top + 28
+        }
+    }
+
+    function Convert-TransferSizeToBytes {
+        param([string]$Text)
+
+        if ([string]::IsNullOrWhiteSpace($Text)) {
+            return $null
+        }
+
+        $match = [regex]::Match($Text.Trim(), '^(?<value>\d+(?:\.\d+)?)(?<unit>B|KiB|MiB|GiB|TiB|KB|MB|GB|TB)$', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        if (-not $match.Success) {
+            return $null
+        }
+
+        $value = [double]$match.Groups["value"].Value
+        $unit = $match.Groups["unit"].Value.ToUpperInvariant()
+        switch ($unit) {
+            "B" { return [double]$value }
+            "KIB" { return $value * 1024.0 }
+            "MIB" { return $value * 1024.0 * 1024.0 }
+            "GIB" { return $value * 1024.0 * 1024.0 * 1024.0 }
+            "TIB" { return $value * 1024.0 * 1024.0 * 1024.0 * 1024.0 }
+            "KB" { return $value * 1000.0 }
+            "MB" { return $value * 1000.0 * 1000.0 }
+            "GB" { return $value * 1000.0 * 1000.0 * 1000.0 }
+            "TB" { return $value * 1000.0 * 1000.0 * 1000.0 * 1000.0 }
+            default { return $null }
+        }
+    }
+
+    function Format-TransferBytes {
+        param([double]$Bytes)
+
+        if ($Bytes -lt 0) {
+            $Bytes = 0
+        }
+
+        if ($Bytes -lt 1024.0) {
+            return ('{0:N0} B' -f $Bytes)
+        }
+
+        $units = @("KiB", "MiB", "GiB", "TiB")
+        $value = $Bytes / 1024.0
+        foreach ($unit in $units) {
+            if ($value -lt 1024.0 -or $unit -eq $units[-1]) {
+                return ('{0:N2} {1}' -f $value, $unit)
+            }
+            $value /= 1024.0
+        }
+    }
+
+    function Hide-FileSendOverlay {
+        $fileSendOverlayHideTimer.Stop()
+        $uiState.FileSendOverlayHideAt = $null
+        $uiState.FileSendOverlayProgress = 0.0
+        $uiState.FileSendOverlayFillColor = "#3D7CFF"
+        if ($fileSendOverlayWindow.IsVisible) {
+            $fileSendOverlayWindow.Hide()
+        }
+    }
+
+    function Schedule-FileSendOverlayHide {
+        param([int]$DelayMs = 900)
+
+        $uiState.FileSendOverlayHideAt = [DateTime]::UtcNow.AddMilliseconds($DelayMs)
+        if (-not $fileSendOverlayHideTimer.IsEnabled) {
+            $fileSendOverlayHideTimer.Start()
+        }
+    }
+
+    function Update-FileSendOverlayVisual {
+        param(
+            [double]$Progress = 0.0,
+            [string]$FillColor = "#3D7CFF"
+        )
+
+        $hostWidth = [Math]::Max(0.0, [double]$fileSendOverlayProgressHost.ActualWidth)
+        $hostHeight = [Math]::Max(0.0, [double]$fileSendOverlayProgressHost.ActualHeight)
+        $safeProgress = [Math]::Min(1.0, [Math]::Max(0.0, [double]$Progress))
+        $uiState.FileSendOverlayProgress = $safeProgress
+        $uiState.FileSendOverlayFillColor = $FillColor
+        $fileSendOverlayProgressFill.Background = [System.Windows.Media.BrushConverter]::new().ConvertFromString($FillColor)
+        $progressWidth = if ($hostWidth -gt 0.0) { $hostWidth * $safeProgress } else { 0.0 }
+        Set-ClipRect -Geometry $fileSendOverlayFillClip -X 0.0 -Width $progressWidth -Height $hostHeight
+    }
+
+    function Show-FileSendOverlay {
+        param(
+            [string]$Title,
+            [string]$TargetText,
+            [double]$Progress = 0.0,
+            [string]$PercentText = "0%",
+            [string]$StatsText = "Remaining: --    Speed: --",
+            [string]$FillColor = "#3D7CFF"
+        )
+
+        if (-not $fileSendOverlayWindow.IsVisible) {
+            Update-DropSurfaceLayout
+            $fileSendOverlayWindow.Show()
+        }
+
+        $fileSendOverlayTitleText.Text = $Title
+        $fileSendOverlayTargetText.Text = $TargetText
+        $fileSendOverlayPercentText.Text = $PercentText
+        $fileSendOverlayStatsText.Text = $StatsText
+        Update-FileSendOverlayVisual -Progress $Progress -FillColor $FillColor
+
+        $uiState.FileSendOverlayHideAt = $null
+        $fileSendOverlayHideTimer.Stop()
+        $fileSendOverlayWindow.Topmost = $true
+    }
+
+    function Update-FileSendOverlayFromProgress {
+        param(
+            [string]$DisplayName,
+            [int]$FileCount,
+            $ProgressInfo
+        )
+
+        $title = if ($FileCount -eq 1) { "Sending 1 file" } else { "Sending $FileCount files" }
+        $targetText = "To $DisplayName"
+        $progress = if ($fileSendState.LastParsedProgress) { [double]$fileSendState.LastParsedProgress.ProgressValue } else { 0.0 }
+        $percentText = if ($fileSendState.LastParsedProgress) { [string]$fileSendState.LastParsedProgress.PercentText } else { "0%" }
+        $statsText = if ($fileSendState.LastParsedProgress) { [string]$fileSendState.LastParsedProgress.StatsText } else { "Remaining: calculating...    Speed: --" }
+        $fillColor = "#3D7CFF"
+
+        if ($ProgressInfo) {
+            $incomingProgress = [double]$ProgressInfo.ProgressValue
+            $progress = [Math]::Max($progress, $incomingProgress)
+            $displayPercent = [Math]::Round([Math]::Max(([double]$ProgressInfo.Percent), ($progress * 100.0)), 1)
+            if ($displayPercent -ge 99.95) {
+                $displayPercent = 100.0
+                $progress = 1.0
+                $fillColor = "#2FA36B"
+                $title = "Finalizing transfer"
+            }
+            $percentText = if (($displayPercent % 1) -eq 0) { ('{0:N0}%' -f $displayPercent) } else { ('{0:N1}%' -f $displayPercent) }
+            $totalBytes = Convert-TransferSizeToBytes -Text $ProgressInfo.Size
+            $remainingText = "--"
+            if ($totalBytes -ne $null) {
+                $remainingText = Format-TransferBytes -Bytes ($totalBytes * (1.0 - $progress))
+            }
+            $statsText = "Remaining: $remainingText    Speed: $($ProgressInfo.Speed)"
+            if ($ProgressInfo.Eta) {
+                $statsText += "    ETA: $($ProgressInfo.Eta)"
+            }
+
+            $fileSendState.LastParsedProgress = [pscustomobject]@{
+                ProgressValue = $progress
+                PercentText = $percentText
+                StatsText = $statsText
+            }
+        }
+        elseif ($progress -ge 0.9995) {
+            $progress = 1.0
+            $percentText = "100%"
+            $fillColor = "#2FA36B"
+            $title = "Finalizing transfer"
+        }
+
+        Show-FileSendOverlay -Title $title -TargetText $targetText -Progress $progress -PercentText $percentText -StatsText $statsText -FillColor $fillColor
     }
 
     function Hide-DropZoneWindow {
@@ -1704,11 +2983,30 @@ function Start-TailscaleTrayUi {
     }
 
     function Reset-FileSendState {
+        if ($fileSendState.Session) {
+            $fileSendState.Session.Dispose()
+        }
+        $fileSendState.Session = $null
         $fileSendState.Process = $null
-        $fileSendState.StdoutTask = $null
-        $fileSendState.StderrTask = $null
+        if ($fileSendState.StdoutPump) {
+            $fileSendState.StdoutPump.Dispose()
+        }
+        if ($fileSendState.StderrPump) {
+            $fileSendState.StderrPump.Dispose()
+        }
+        $fileSendState.StdoutPump = $null
+        $fileSendState.StderrPump = $null
+        $fileSendState.StdoutBuffer = ""
+        $fileSendState.StderrBuffer = ""
         $fileSendState.Target = ""
         $fileSendState.FileCount = 0
+        $fileSendState.UseToast = $false
+        $fileSendState.ToastSequence = [uint32]0
+        $fileSendState.LastProgressValue = ""
+        $fileSendState.LastProgressString = ""
+        $fileSendState.LastProgressStatus = ""
+        $fileSendState.LastParsedProgress = $null
+        $fileSendState.LastRenderedProgressVersion = -1
     }
 
     function Start-FileSend {
@@ -1731,41 +3029,74 @@ function Start-TailscaleTrayUi {
             [System.Windows.MessageBox]::Show("A file transfer is already in progress. Please wait for it to finish.", "Tailscale Status", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Information) | Out-Null
             return
         }
+        if ($fileSendState.Session -and -not $fileSendState.Session.HasExited) {
+            [System.Windows.MessageBox]::Show("A file transfer is already in progress. Please wait for it to finish.", "Tailscale Status", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Information) | Out-Null
+            return
+        }
 
         $args = @("file", "cp")
         $args += $Files
         $args += "${Target}:"
 
-        $startInfo = New-Object System.Diagnostics.ProcessStartInfo
-        $startInfo.FileName = "tailscale"
-        $startInfo.Arguments = [string]::Join(" ", ($args | ForEach-Object {
-            if ($_ -match '\s') { '"' + $_ + '"' } else { $_ }
-        }))
-        $startInfo.UseShellExecute = $false
-        $startInfo.RedirectStandardOutput = $true
-        $startInfo.RedirectStandardError = $true
-        $startInfo.CreateNoWindow = $true
-        $startInfo.WorkingDirectory = [System.IO.Path]::GetDirectoryName($HeadlessScriptPath)
+        $taildropCommand = [string]::Join(" ", (@("tailscale") + ($args | ForEach-Object {
+            if ($_ -match '[\s"]') {
+                '"' + ($_ -replace '"', '\"') + '"'
+            }
+            else {
+                $_
+            }
+        })))
+        $commandLine = 'cmd.exe /d /s /c "' + $taildropCommand + '"'
+        $workingDirectory = [System.IO.Path]::GetDirectoryName($HeadlessScriptPath)
 
-        $process = New-Object System.Diagnostics.Process
-        $process.StartInfo = $startInfo
-        [void]$process.Start()
+        try {
+            Ensure-ConptyProcessType
+            if (-not ("TailscaleStatusConptyProcess" -as [type])) {
+                throw "ConPTY support could not be initialized."
+            }
 
-        $fileSendState.Process = $process
-        $fileSendState.StdoutTask = $process.StandardOutput.ReadToEndAsync()
-        $fileSendState.StderrTask = $process.StandardError.ReadToEndAsync()
-        $fileSendState.Target = $DisplayName
-        $fileSendState.FileCount = $Files.Count
-        Register-RecentTaildropTarget -Target $Target
-        Sync-QuickSendItems
-        $fileSendPollTimer.Start()
-        $uiState.PendingQuickSendFiles = @()
-        Update-QuickSendStatus
-        Set-DropZoneVisualState -State "idle"
-
-        $notifyIcon.BalloonTipTitle = "Tailscale Status"
-        $notifyIcon.BalloonTipText = "Sending $($Files.Count) file(s) to $DisplayName..."
-        $notifyIcon.ShowBalloonTip(2500)
+            $session = [TailscaleStatusConptyProcess]::Start($commandLine, $workingDirectory)
+            $fileSendState.Session = $session
+            $fileSendState.Process = $null
+            $fileSendState.StdoutPump = $null
+            $fileSendState.StderrPump = $null
+            $fileSendState.StdoutBuffer = ""
+            $fileSendState.StderrBuffer = ""
+            $fileSendState.Target = $DisplayName
+            $fileSendState.FileCount = $Files.Count
+            Register-RecentTaildropTarget -Target $Target
+            Sync-QuickSendItems
+            $fileSendPollTimer.Start()
+            $uiState.PendingQuickSendFiles = @()
+            Update-QuickSendStatus
+            Set-DropZoneVisualState -State "idle"
+            Hide-QuickSendPanel
+            $sendTitle = if ($Files.Count -eq 1) { "Sending 1 file" } else { "Sending $($Files.Count) files" }
+            $fileSendState.UseToast = $false
+            [void]$window.Dispatcher.BeginInvoke(
+                [System.Windows.Threading.DispatcherPriority]::ApplicationIdle,
+                [System.Action]{
+                    try {
+                        Show-FileSendOverlay `
+                            -Title $sendTitle `
+                            -TargetText "To $DisplayName" `
+                            -Progress 0.0 `
+                            -PercentText "0%" `
+                            -StatsText "Remaining: preparing transfer...    Speed: --"
+                    }
+                    catch {
+                    }
+                }
+            )
+        }
+        catch {
+            [System.Windows.MessageBox]::Show(
+                "Failed to start Taildrop transfer.`n`n$($_.Exception.Message)",
+                "Tailscale Status",
+                [System.Windows.MessageBoxButton]::OK,
+                [System.Windows.MessageBoxImage]::Error
+            ) | Out-Null
+        }
     }
 
     $relayAnimationTimer.Add_Tick({
@@ -1778,45 +3109,86 @@ function Start-TailscaleTrayUi {
     })
 
     $fileSendPollTimer.Add_Tick({
-        if (-not $fileSendState.Process) {
+        if (-not $fileSendState.Session) {
             $fileSendPollTimer.Stop()
             return
         }
 
-        if (-not $fileSendState.Process.HasExited) {
+        if (-not $fileSendState.Session.HasExited) {
+            $progressVersion = $fileSendState.Session.ProgressVersion
+            if ($progressVersion -ne $fileSendState.LastRenderedProgressVersion) {
+                $progressInfo = $fileSendState.Session.GetLatestProgress()
+                Update-FileSendOverlayFromProgress -DisplayName $fileSendState.Target -FileCount $fileSendState.FileCount -ProgressInfo $progressInfo
+                $fileSendState.LastRenderedProgressVersion = $progressVersion
+            }
             return
         }
 
-        $completedProcess = $fileSendState.Process
-        $stdoutTask = $fileSendState.StdoutTask
-        $stderrTask = $fileSendState.StderrTask
+        $completedSession = $fileSendState.Session
+        $completedExitCode = $completedSession.ExitCode
+        $fileSendState.StdoutBuffer = $completedSession.GetSnapshot()
+        $fileSendState.StderrBuffer = ""
+        $stdout = $fileSendState.StdoutBuffer
+        $stderr = $fileSendState.StderrBuffer
+        $usedToast = [bool]$fileSendState.UseToast
         $targetName = $fileSendState.Target
         $fileCount = $fileSendState.FileCount
         $fileSendPollTimer.Stop()
         Reset-FileSendState
 
         try {
-            $stdout = $stdoutTask.GetAwaiter().GetResult()
-            $stderr = $stderrTask.GetAwaiter().GetResult()
-            $message = ($stdout + [Environment]::NewLine + $stderr).Trim()
+            $message = Normalize-TerminalText -Text ($stdout + [Environment]::NewLine + $stderr)
+            $progressInfo = $completedSession.GetLatestProgress()
 
-            if ($completedProcess.ExitCode -eq 0) {
-                $notifyIcon.BalloonTipTitle = "Tailscale Status"
-                $notifyIcon.BalloonTipText = "Sent $fileCount file(s) to $targetName."
-                $notifyIcon.ShowBalloonTip(3000)
+            if ($completedExitCode -eq 0) {
+                $statsText = if ($progressInfo) {
+                    "Remaining: 0 B    Speed: $($progressInfo.Speed)"
+                }
+                else {
+                    "Transfer complete."
+                }
+                Show-FileSendOverlay `
+                    -Title "Transfer complete" `
+                    -TargetText "Sent $fileCount file(s) to $targetName" `
+                    -Progress 1.0 `
+                    -PercentText "100%" `
+                    -StatsText $statsText `
+                    -FillColor "#2FA36B"
+                Schedule-FileSendOverlayHide -DelayMs 2200
             }
             else {
                 if (-not $message) {
-                    $message = "tailscale file cp failed with exit code $($completedProcess.ExitCode)."
+                    $message = "tailscale file cp failed with exit code $completedExitCode."
                 }
+                Show-FileSendOverlay `
+                    -Title "Transfer failed" `
+                    -TargetText "Could not send $fileCount file(s) to $targetName" `
+                    -Progress 1.0 `
+                    -PercentText "Failed" `
+                    -StatsText $message `
+                    -FillColor "#D34B4B"
+                Schedule-FileSendOverlayHide -DelayMs 2600
                 [System.Windows.MessageBox]::Show($message, "Tailscale Status", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Error) | Out-Null
             }
         }
         finally {
-            if ($completedProcess) {
-                $completedProcess.Dispose()
+            if ($completedSession) {
+                $completedSession.Dispose()
             }
         }
+    })
+
+    $fileSendOverlayHideTimer.Add_Tick({
+        if (-not $uiState.FileSendOverlayHideAt) {
+            $fileSendOverlayHideTimer.Stop()
+            return
+        }
+
+        if ([DateTime]::UtcNow -lt $uiState.FileSendOverlayHideAt) {
+            return
+        }
+
+        Hide-FileSendOverlay
     })
 
     $quickSendHideTimer.Add_Tick({
@@ -3063,10 +4435,14 @@ function Start-TailscaleTrayUi {
         $refreshPollTimer.Stop()
         $relayAnimationTimer.Stop()
         $fileSendPollTimer.Stop()
+        $fileSendOverlayHideTimer.Stop()
         $quickSendHideTimer.Stop()
         $globalInputTimer.Stop()
         if ($quickSendWindow.IsVisible) {
             $quickSendWindow.Hide()
+        }
+        if ($fileSendOverlayWindow.IsVisible) {
+            $fileSendOverlayWindow.Hide()
         }
         if ($dropZoneWindow.IsVisible) {
             $dropZoneWindow.Hide()
@@ -3080,12 +4456,22 @@ function Start-TailscaleTrayUi {
         }
         $notifyIcon.Visible = $false
         Stop-AllRefreshProcesses
-        if ($fileSendState.Process -and -not $fileSendState.Process.HasExited) {
+        if ($fileSendState.Session -and -not $fileSendState.Session.HasExited) {
+            try {
+                $fileSendState.Session.Kill()
+            }
+            catch {
+            }
+        }
+        elseif ($fileSendState.Process -and -not $fileSendState.Process.HasExited) {
             try {
                 $fileSendState.Process.Kill()
             }
             catch {
             }
+        }
+        if ($fileSendState.Session) {
+            $fileSendState.Session.Dispose()
         }
         if ($fileSendState.Process) {
             $fileSendState.Process.Dispose()
@@ -3125,8 +4511,31 @@ function Start-TailscaleTrayUi {
         }
     })
 
+    $fileSendOverlayProgressHost.Add_SizeChanged({
+        if (-not $fileSendOverlayWindow.IsVisible) {
+            return
+        }
+
+        Update-FileSendOverlayVisual `
+            -Progress ([double]$uiState.FileSendOverlayProgress) `
+            -FillColor ([string]$uiState.FileSendOverlayFillColor)
+    })
+
     $quickSendWindow.Add_SourceInitialized({
         Update-DropSurfaceLayout
+    })
+
+    $fileSendOverlayWindow.Add_SourceInitialized({
+        Update-DropSurfaceLayout
+    })
+
+    $fileSendOverlayWindow.Add_MouseLeftButtonDown({
+        try {
+            $uiState.FileSendOverlayManuallyPositioned = $true
+            $fileSendOverlayWindow.DragMove()
+        }
+        catch {
+        }
     })
 
     $dropZoneWindow.Add_SourceInitialized({

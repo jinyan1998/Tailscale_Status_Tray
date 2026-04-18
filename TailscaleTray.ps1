@@ -13,6 +13,7 @@ Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName PresentationFramework
 Add-Type -AssemblyName PresentationCore
 Add-Type -AssemblyName WindowsBase
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
 
 $coreScriptPath = Join-Path -Path $PSScriptRoot -ChildPath "lib\Tailscale.Core.ps1"
 $uiScriptPath = Join-Path -Path $PSScriptRoot -ChildPath "lib\Tailscale.UI.ps1"
