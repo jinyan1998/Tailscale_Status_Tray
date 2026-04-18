@@ -1919,6 +1919,8 @@ function Start-TailscaleTrayUi {
         RelayErrorMessage = ""
         RelaySweepOffset = 0.0
         RelayAnimationRunning = $false
+        LastPeerProgressKey = ""
+        LastRelayVisualKey = ""
     }
 
     $uiState = [pscustomobject]@{
@@ -1951,7 +1953,7 @@ function Start-TailscaleTrayUi {
     $refreshPollTimer = New-Object System.Windows.Threading.DispatcherTimer
     $refreshPollTimer.Interval = [TimeSpan]::FromMilliseconds(250)
     $relayAnimationTimer = New-Object System.Windows.Threading.DispatcherTimer
-    $relayAnimationTimer.Interval = [TimeSpan]::FromMilliseconds(16)
+    $relayAnimationTimer.Interval = [TimeSpan]::FromMilliseconds(33)
     $fileSendPollTimer = New-Object System.Windows.Threading.DispatcherTimer
     $fileSendPollTimer.Interval = [TimeSpan]::FromMilliseconds(220)
     $fileSendOverlayHideTimer = New-Object System.Windows.Threading.DispatcherTimer
@@ -2523,7 +2525,6 @@ function Start-TailscaleTrayUi {
             if ($displayPercent -ge 99.95) {
                 $displayPercent = 100.0
                 $progress = 1.0
-                $fillColor = "#2FA36B"
                 $title = "Finalizing transfer"
             }
             $percentText = if (($displayPercent % 1) -eq 0) { ('{0:N0}%' -f $displayPercent) } else { ('{0:N1}%' -f $displayPercent) }
@@ -2536,6 +2537,9 @@ function Start-TailscaleTrayUi {
             if ($ProgressInfo.Eta) {
                 $statsText += "    ETA: $($ProgressInfo.Eta)"
             }
+            if ($displayPercent -ge 100.0) {
+                $statsText = "Uploaded. Waiting for Tailscale to finish..."
+            }
 
             $fileSendState.LastParsedProgress = [pscustomobject]@{
                 ProgressValue = $progress
@@ -2546,8 +2550,8 @@ function Start-TailscaleTrayUi {
         elseif ($progress -ge 0.9995) {
             $progress = 1.0
             $percentText = "100%"
-            $fillColor = "#2FA36B"
             $title = "Finalizing transfer"
+            $statsText = "Uploaded. Waiting for Tailscale to finish..."
         }
 
         Show-FileSendOverlay -Title $title -TargetText $targetText -Progress $progress -PercentText $percentText -StatsText $statsText -FillColor $fillColor
@@ -3224,8 +3228,13 @@ function Start-TailscaleTrayUi {
         $hostHeight = [Math]::Max(0.0, [double]$peerProgressHost.ActualHeight)
 
         if ($Indeterminate) {
+            $renderKey = "indeterminate|$hostHeight"
+            if ($refreshState.LastPeerProgressKey -eq $renderKey) {
+                return
+            }
             Set-PeerMetaText -Text "Refreshing peer telemetry..."
             Set-ClipRect -Geometry $peerFillClip -X 0.0 -Width 0.0 -Height $hostHeight
+            $refreshState.LastPeerProgressKey = $renderKey
             return
         }
 
@@ -3236,6 +3245,11 @@ function Start-TailscaleTrayUi {
         $allPeersText = if ($hasPeerCounts) { [string]([Math]::Max(0, [int]$refreshState.AllPeers)) } else { "-" }
         $text = "Peers refreshed/active/all: $safeValue/$activePeersText/$allPeersText"
         $progressWidth = if ($hostWidth -gt 0.0) { $hostWidth * ($safeValue / [double]$safeTotal) } else { 0.0 }
+        $displayWidth = if ($safeValue -ge $safeTotal) { 0.0 } else { $progressWidth }
+        $renderKey = "{0}|{1}|{2:N2}|{3:N2}" -f $safeValue, $safeTotal, $displayWidth, $hostHeight
+        if ($refreshState.LastPeerProgressKey -eq $renderKey -and $peerMetaText.Text -eq $text) {
+            return
+        }
         Set-PeerMetaText -Text $text
         if ($safeValue -ge $safeTotal) {
             Set-ClipRect -Geometry $peerFillClip -X 0.0 -Width 0.0 -Height $hostHeight
@@ -3243,6 +3257,7 @@ function Start-TailscaleTrayUi {
         else {
             Set-ClipRect -Geometry $peerFillClip -X 0.0 -Width $progressWidth -Height $hostHeight
         }
+        $refreshState.LastPeerProgressKey = $renderKey
     }
 
     function Set-RelayProgressState {
@@ -3273,22 +3288,37 @@ function Start-TailscaleTrayUi {
                 if (-not $relayAnimationTimer.IsEnabled) {
                     $relayAnimationTimer.Start()
                 }
-                Set-RelayMetaText -Text "Refreshing relay reachability..." -Persist $false
-                Set-ClipRect -Geometry $relayFillClip -X ([double]$refreshState.RelaySweepOffset) -Width $sweepWidth -Height $hostHeight
+                $text = "Refreshing relay reachability..."
+                $renderKey = "running|{0:N2}|{1:N2}|{2:N2}" -f ([double]$refreshState.RelaySweepOffset), $sweepWidth, $hostHeight
+                if ($refreshState.LastRelayVisualKey -ne $renderKey -or $relayMetaText.Text -ne $text) {
+                    Set-RelayMetaText -Text $text -Persist $false
+                    Set-ClipRect -Geometry $relayFillClip -X ([double]$refreshState.RelaySweepOffset) -Width $sweepWidth -Height $hostHeight
+                    $refreshState.LastRelayVisualKey = $renderKey
+                }
             }
             "done" {
                 $relayAnimationTimer.Stop()
                 $refreshState.RelayAnimationRunning = $false
                 $refreshState.RelaySweepOffset = 0.0
-                Set-ClipRect -Geometry $relayFillClip -X 0.0 -Width 0.0 -Height $hostHeight
-                Set-RelayMetaText -Text $uiState.LastRelayMetaText -Persist $false
+                $text = $uiState.LastRelayMetaText
+                $renderKey = "done|0|0|{0:N2}" -f $hostHeight
+                if ($refreshState.LastRelayVisualKey -ne $renderKey -or $relayMetaText.Text -ne $text) {
+                    Set-ClipRect -Geometry $relayFillClip -X 0.0 -Width 0.0 -Height $hostHeight
+                    Set-RelayMetaText -Text $text -Persist $false
+                    $refreshState.LastRelayVisualKey = $renderKey
+                }
             }
             default {
                 $relayAnimationTimer.Stop()
                 $refreshState.RelayAnimationRunning = $false
                 $refreshState.RelaySweepOffset = 0.0
-                Set-RelayMetaText -Text $uiState.LastRelayMetaText -Persist $false
-                Set-ClipRect -Geometry $relayFillClip -X 0.0 -Width 0.0 -Height $hostHeight
+                $text = $uiState.LastRelayMetaText
+                $renderKey = "idle|0|0|{0:N2}" -f $hostHeight
+                if ($refreshState.LastRelayVisualKey -ne $renderKey -or $relayMetaText.Text -ne $text) {
+                    Set-RelayMetaText -Text $text -Persist $false
+                    Set-ClipRect -Geometry $relayFillClip -X 0.0 -Width 0.0 -Height $hostHeight
+                    $refreshState.LastRelayVisualKey = $renderKey
+                }
             }
         }
     }
